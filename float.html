@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="floatwin">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>澄屿 · 详情</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css?v=20261127b">
+<style>
+  /* 独立详情小窗（Tauri detail 窗口）：透明底，里面是一张圆角卡。
+   * 这个窗口自带 WebGL 之外的一切——3D 画面是主页窗推过来的 JPEG 帧流，
+   * 所以这里只需要 <img>，不需要 three.js。 */
+  html.floatwin, html.floatwin body{background:transparent;margin:0;height:100%;overflow:hidden}
+  html.floatwin body{font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#123a44}
+  .fw-card{position:absolute;inset:8px;display:flex;flex-direction:column;gap:9px;
+    background:#fff;border:1px solid #9fcdd3;border-radius:14px;overflow:hidden;
+    box-shadow:0 10px 28px rgba(8,44,56,.32)}
+  .fw-stage{position:relative;flex:none;width:100%;height:294px;overflow:hidden;
+    background:linear-gradient(150deg,#155066,#0a2e3c);cursor:grab;touch-action:none;user-select:none;display:grid;place-items:center}
+  .fw-stage:active{cursor:grabbing}
+  .fw-stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:block}
+  /* 注意：这两条 display:block 会盖掉 [hidden] 的 UA 样式，必须显式补 !important ——
+   * 否则帧流用的 <img> 一直压在 canvas 上面，拖动全被它吃掉（2026-11-26 踩过）。 */
+  .fw-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;outline:none;touch-action:none}
+  #fwImg[hidden],#fwCanvas[hidden]{display:none!important}
+  .fw-poster{position:absolute;inset:0;display:grid;place-items:center;font-size:44px}
+  .fw-poster img{position:static;width:100%;height:100%;object-fit:contain;opacity:.92}
+  .fw-body{flex:1;min-height:0;overflow:auto;padding:0 14px 12px;font-size:12.5px;line-height:1.55}
+  .fw-close{all:unset;cursor:pointer;position:absolute;top:8px;right:10px;z-index:4;width:26px;height:26px;
+    display:grid;place-items:center;border-radius:50%;background:rgba(255,255,255,.86);color:#245a66;
+    font-size:13px;box-shadow:0 2px 6px rgba(8,44,56,.28)}
+  .fw-close:hover{background:#fff}
+  .fw-tip{position:absolute;left:0;right:0;bottom:0;z-index:2;text-align:center;font-size:10px;
+    color:rgba(255,255,255,.66);padding:3px 0;background:linear-gradient(transparent,rgba(0,0,0,.45));pointer-events:none}
+  /* 资料区和窗内浮层共用同一套类名（.hf-title / .hf-rows / .dex-head …），
+   * 宽度不同，个别元素在这里压一下间距 */
+  .fw-body .dex-rows{grid-template-columns:1fr;gap:5px}
+  .fw-body .sf-foot{margin-top:8px}
+  .fw-body .hf-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px}
+</style>
+</head>
+<body>
+<div class="fw-card">
+  <div class="fw-stage" id="fwStage">
+    <div class="fw-poster" id="fwPoster"></div>
+    <canvas id="fwCanvas" class="fw-canvas" hidden></canvas>
+    <img id="fwImg" alt="" hidden>
+    <button class="fw-close" id="fwClose" title="关闭">✕</button>
+    <span class="fw-tip">拖动旋转 · 滚轮缩放</span>
+  </div>
+  <div class="fw-body" id="fwBody"></div>
+</div>
+<script src="vendor/three.min.js?v=20261127b"></script>
+<script src="vendor/GLTFLoader.js?v=20261127b"></script>
+<script src="vendor/SkeletonUtils.js?v=20261127b"></script>
+<script src="js/models.js?v=20261127b"></script>
+<script src="js/species.js?v=20261127b"></script>
+<script src="js/render.js?v=20261127b"></script>
+<script src="js/float.js?v=20261127b"></script>
+</body>
+</html>

@@ -4,11 +4,18 @@
 蒙皮网格会忽略节点自身变换，所以必须把旋转烘焙进顶点，否则鱼会侧躺。
 
 用法: python3 tools/rig_fish.py <src.glb> <dst.glb> [摆尾幅度比=0.077]
+
+顶点怎么分成「躯干 / 背鳍 / 臀鳍 / 尾鳍」、权重怎么算，都在 fish_rig_classify.py
+（已绑骨的成品改规则后用 reclass_fins.py 就地重算，不用回到这里重跑）。
 """
 import json
 import math
+import os
 import struct
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from fish_rig_classify import classify, skin_weights, lerp_profile, K, U_CUTS, G_DORSAL, G_ANAL, G_CAUDAL  # noqa: E402
 
 SRC, DST = sys.argv[1], sys.argv[2]
 TIP_RATIO = float(sys.argv[3]) if len(sys.argv) > 3 else 0.105
@@ -23,8 +30,6 @@ TAIL_BONE_U = (TAIL_U + 1.0) * 0.5
 # AI 模型约定是「背朝 -Z」，烘完正好翻正，所以要保留默认烘焙。
 NO_BAKE = len(sys.argv) > 5 and sys.argv[5] == 'nobake'
 
-K = 9
-U_CUTS = [0.0, 0.13, 0.27, 0.41, 0.55, 0.68, 0.79, 0.89, 1.0]
 N_KEYS = 32
 CYCLE = 0.9
 WAVES = 1.05
@@ -152,40 +157,22 @@ half_w = max(max(zs), -min(zs))
 print("bbox x %.3f..%.3f  y %.3f..%.3f  z %.3f..%.3f" %
       (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)))
 
-thick = half_w * 0.35
-NB = 32
-
-
-def station(u):
-    return min(NB - 1, max(0, int(u * NB)))
-
-
 def u_of(i):
     return min(max((x_head - xs[i]) / span, 0.0), 1.0)
 
 
-# ---------- 2. 每段躯干的上下缘（只用有厚度的顶点，避开鳍膜） ----------
-top = [None] * NB
-bot = [None] * NB
-hw = [0.0] * NB
-for i in range(nverts):
-    if abs(zs[i]) < thick:
-        continue
-    k = station(u_of(i))
-    top[k] = ys[i] if top[k] is None else max(top[k], ys[i])
-    bot[k] = ys[i] if bot[k] is None else min(bot[k], ys[i])
-    hw[k] = max(hw[k], abs(zs[i]))
-
-for k in range(NB):
-    if top[k] is None:
-        nk = next((j for j in range(k + 1, NB) if top[j] is not None), None)
-        pk = next((j for j in range(k - 1, -1, -1) if top[j] is not None), None)
-        if nk is not None:
-            top[k], bot[k], hw[k] = top[nk], bot[nk], hw[nk]
-        elif pk is not None:
-            top[k], bot[k], hw[k] = top[pk], bot[pk], hw[pk]
-        else:
-            top[k], bot[k] = max(ys), min(ys)
+# ---------- 2. 顶点分组：躯干 / 背鳍 / 臀鳍 / 尾鳍，规则见 fish_rig_classify.py ----------
+ia = acc[prim["indices"]]
+idx = struct.unpack_from("<%d%s" % (ia["count"], {5121: "B", 5123: "H", 5125: "I"}[ia["componentType"]]),
+                         bin_blob, view_slice(ia))
+edges = set()
+for t in range(0, len(idx), 3):
+    a, b, c = idx[t], idx[t + 1], idx[t + 2]
+    edges.add((a, b) if a < b else (b, a))
+    edges.add((b, c) if b < c else (c, b))
+    edges.add((a, c) if a < c else (c, a))
+cls = classify(xs, ys, zs, TAIL_U, None, edges)
+thick, grp = cls["thick"], cls["grp"]
 
 # ---------- 3. 脊线 ----------
 def mean_y(lo, hi):
@@ -197,20 +184,7 @@ y_head, y_tail = mean_y(0.04, 0.28), mean_y(0.72, 0.96)
 print("脊线 head y=%.3f  tail y=%.3f" % (y_head, y_tail))
 spine = [(x_head - u * span, y_head + (y_tail - y_head) * u, 0.0) for u in U_CUTS]
 
-# ---------- 4. 鳍顶点分类 ----------
-G_BODY, G_DORSAL, G_ANAL, G_CAUDAL = 0, 1, 2, 3
-grp = [G_BODY] * nverts
-for i in range(nverts):
-    u = u_of(i)
-    k = station(u)
-    thin = abs(zs[i]) <= max(hw[k] * 0.55, thick * 1.15)
-    if u > TAIL_U and thin:
-        grp[i] = G_CAUDAL
-    elif thin and ys[i] > top[k] + 0.012:
-        grp[i] = G_DORSAL
-    elif thin and ys[i] < bot[k] - 0.012:
-        grp[i] = G_ANAL
-
+# ---------- 4. 鳍顶点分类（在 classify 里完成，这里只报数） ----------
 cnt = {G_DORSAL: 0, G_ANAL: 0, G_CAUDAL: 0}
 for g in grp:
     if g:
@@ -232,8 +206,8 @@ for g, name in ((G_DORSAL, "fin_dorsal"), (G_ANAL, "fin_anal"), (G_CAUDAL, "fin_
         by = y_head + (y_tail - y_head) * 0.98
     else:
         px = sum(xs[i] for i in idx) / len(idx)
-        ku = station(min(max((x_head - px) / span, 0), 1))
-        by = top[ku] if g == G_DORSAL else bot[ku]
+        up = min(max((x_head - px) / span, 0), 1)
+        by = lerp_profile(cls["base_top"] if g == G_DORSAL else cls["base_bot"], up)
     pk = min(range(K), key=lambda k: abs(spine[k][0] - px))
     bones.append({"name": name, "pos": (px, by, 0.0), "parent": pk,
                   "kind": "fin", "fins": idx, "gi": g})
@@ -242,48 +216,8 @@ NBONE = len(bones)
 print("骨骼共 %d 根" % NBONE)
 
 # ---------- 6. 蒙皮权重（相邻两节脊椎 + 一根鳍骨） ----------
-fin_ramp = {}
-for bi, b in enumerate(bones):
-    if b["kind"] != "fin":
-        continue
-    if b["gi"] == G_CAUDAL:
-        vals = [u_of(i) for i in b["fins"]]
-    else:
-        vals = [ys[i] for i in b["fins"]]
-    fin_ramp[b["gi"]] = (min(vals), max(vals))
-
-JOINTS, WEIGHTS = bytearray(), bytearray()
-for i in range(nverts):
-    u = u_of(i)
-    seg = K - 2
-    for k in range(K - 1):
-        if u <= U_CUTS[k + 1] or k == K - 2:
-            seg = k
-            break
-    t = min(max((u - U_CUTS[seg]) / max(U_CUTS[seg + 1] - U_CUTS[seg], 1e-6), 0.0), 1.0)
-
-    wf, fin_idx = 0.0, 0
-    g = grp[i]
-    if g:
-        for bi, b in enumerate(bones):
-            if b["kind"] == "fin" and b["gi"] == g:
-                fin_idx = bi
-                break
-        lo, hi = fin_ramp[g]
-        if hi - lo > 1e-6:
-            v = u if g == G_CAUDAL else ys[i]
-            ramp = (hi - v) / (hi - lo) if g == G_ANAL else (v - lo) / (hi - lo)
-            wf = min(max(ramp, 0.0), 1.0) * 0.88
-
-    a = int(round((1.0 - t) * (1.0 - wf) * 255))
-    b2 = int(round(t * (1.0 - wf) * 255))
-    c2 = 255 - a - b2
-    if c2 < 0:
-        a = max(0, a + c2)
-        b2 = 255 - a
-        c2 = 0
-    JOINTS += bytes((seg, seg + 1, fin_idx, 0))
-    WEIGHTS += bytes((a, b2, c2, 0))
+fin_idx = {b["gi"]: bi for bi, b in enumerate(bones) if b["kind"] == "fin"}
+JOINTS, WEIGHTS = skin_weights(nverts, u_of, grp, fin_idx, cls["finw"])
 
 IBM = bytearray()
 for b in bones:

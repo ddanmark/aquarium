@@ -1,15 +1,23 @@
 /* 澄屿 · 生态水族箱 —— 模拟引擎
- * 时间：1 现实秒 = 20 模拟分钟（1× 速度），可用 4× / 16× 快进。
+ * 时间：内部以「游戏分钟」记账，1 游戏天 = 1440 游戏分钟。
+ *   speed 是现实倍速：1× = 与现实完全同步（现实 24 小时 = 游戏 1 天），
+ *   100× = 现实 14.4 分钟过 1 天。生态结算跟倍速走，鱼虾游动恒为现实时间。
  * 生态：鱼便与残饵 -> 氨氮 -> 硝化 -> 硝酸盐 -> 水草吸收 / 换水移出；
- *       光照 -> 光合作用产氧 / 夜间呼吸耗氧；强光 + 高硝酸盐 -> 藻类。
+ *       光照 -> 光合作用产氧 / 夜间呼吸耗氧。
  */
 (function () {
   'use strict';
   var D = window.AW_DATA;
-  var MIN_PER_SEC = 20;
   var SAVE_KEY = 'aw_aquarium_v1';
+  /* 已下架品种：species.js 里删掉后 D.get 拿不到，load() 会把对应生物过滤掉。
+   * 这里留一份 id → 名字，让老存档加载时能给一句交代，而不是悄悄少几只。 */
+  var RETIRED = { apple: '苹果螺' };
   var uid = 0;
   var cap = 0; // 兼容旧存档时的兜底
+  /* 日志环形缓冲上限。日志也随存档持久化，这个值同时决定「全部」能翻多久：
+   * 500 条 ≈ 正常节奏下几十天的日常，足够回溯「水草怎么没了」。
+   * 早先是 200，而且主页同步只带 160 条，玩家切「全部」也看不到更早的。 */
+  var EVENT_CAP = 500;
 
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
   function rnd(a, b) { return a + Math.random() * (b - a); }
@@ -20,9 +28,20 @@
     return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
   }
 
+  /* 事件外发钩子：桌面壳把每条事件追加到按类型分文件的日志里。
+   * 模拟层不依赖 Tauri；网页模式下没挂钩子就只进内存环。 */
+  var eventSink = null;
+  function setEventSink(fn) { eventSink = (typeof fn === 'function') ? fn : null; }
+
   function pushEvent(s, text, type) {
-    s.events.unshift({ day: s.day, time: fmtTime(s.minutes), text: text, type: type || 'info' });
-    if (s.events.length > 70) s.events.length = 70;
+    /* 单调递增序号：主页只带最近 N 条，靠 n 判断哪些是新的，避免按
+     * 「day+time+text」去重时把同一分钟的两条同名事件吃掉。 */
+    s.evSeq = (typeof s.evSeq === 'number' && isFinite(s.evSeq) ? s.evSeq : 0) + 1;
+    var ev = { n: s.evSeq, day: s.day, time: fmtTime(s.minutes), text: text, type: type || 'info' };
+    s.events.unshift(ev);
+    /* 环形缓冲：500 条，超出后最旧的被顶掉。磁盘日志不受这个限制。 */
+    if (s.events.length > EVENT_CAP) s.events.length = EVENT_CAP;
+    if (eventSink) { try { eventSink(ev); } catch (e) { } }
   }
 
   function currentLight(s) {
@@ -48,7 +67,10 @@
     var m = 0;
     s.creatures.forEach(function (c) {
       var sp = D.get(c.specId);
-      if (sp && sp.kind === 'plant') m += (0.25 + c.h / Math.max(0.1, sp.maxH)) * sp.uptake;
+      /* 草毯是一「片」多丛，按丛数的平方根折算：铺满缸底确实更吸肥产氧，
+       * 但不能让 10 丛直接吃出 10 倍产氧把水质模型冲垮。 */
+      var k = c.carpet ? Math.sqrt(c.carpet) : 1;
+      if (sp && sp.kind === 'plant') m += (0.25 + c.h / Math.max(0.1, sp.maxH)) * sp.uptake * k;
     });
     return m;
   }
@@ -103,7 +125,15 @@
       name: opt.name || '', disease: 0, sickDays: 0, oldNoted: false,
       sizeCm: sp.kind === 'plant' ? 0 : (opt.sizeCm || sp.size[0] * rnd(0.92, 1.12)),
       h: sp.kind === 'plant' ? (opt.h || rnd(0.055, 0.10)) : 0,
-      yellow: 0, born: s.day, restPhase: rnd(0, 6.28)
+      /* 草毯：>0 表示这一个体由多少丛拼成（铺满缸底），渲染层据此建瓦片 */
+      carpet: opt.carpet || 0,
+      yellow: 0, born: s.day, restPhase: rnd(0, 6.28),
+      /* 性格：只影响表现（抢食积极度 / 受惊反应），不参与生死结算 */
+      temper: opt.temper || pick(['bold', 'timid', 'calm']),
+      /* 品系：代数、亲本品相、父母 id。没有繁殖过的个体按第 1 代、底分 50 计 */
+      gen: opt.gen || 1,
+      pedigree: opt.pedigree != null ? opt.pedigree : 50,
+      parents: opt.parents || null
     };
     if (sp.kind === 'fish') c.y = rnd(sp.layer[0] + 0.04, sp.layer[1] - 0.04);
     else if (sp.kind === 'plant') { c.y = 0.955; c.vx = 0; }
@@ -118,7 +148,7 @@
 
   function create() {
     var s = {
-      version: 2, coins: 10000, day: 1, minutes: 8 * 60, speed: 1, paused: false,
+      version: 2, coins: 10000, day: 1, minutes: 8 * 60, speed: 100, speedMig: 2, paused: false,   /* speed = 时间流速：1 = 与现实完全同步，100 = 现实的 100 倍（1 游戏天 = 现实 14.4 分钟） */
       lightOn: true, lightLevel: 0.62, heaterOn: true, targetTemp: 25,
       filterOn: true, airOn: false,
       equipment: { filter: true, light: true, heater: true, air: true, driftwood: false, rocks: true },
@@ -130,17 +160,31 @@
       /* 默认 90×30×37cm 缸：鱼的显示比例按 cm 换算，大缸里小鱼才显得合理。 */
       tankSize: 'huge', tankDims: { l: 90, w: 30, h: 37 }, tankMig: 3, substrate: 'sand', subOwned: ['sand'], viewMode: 'flat', vmMig: 2, seasonNote: -1,
       auto: {
-        /* 默认开箱可挂机：定时喂食、定时换水、缺氧自动打氧、发现病鱼自动治疗。
-         * 自动擦藻和日照开关灯仍留给玩家自己决定（擦藻会花贝壳币，开关灯影响观感）。 */
+        /* v8：管家全家桶默认开启（喂食/换水/日照灯/增氧/下药/自动卖鱼/修剪/恒温），开箱即可挂机 */
         feed: { on: true, every: 720, foodId: 'flake', foodIds: ['flake', 'sinking'], acc: 0 },
-        water: { on: true, everyDays: 5, acc: 0 },
-        scrub: { on: false, acc: 0 },
-        light: { on: false }, air: { on: true }, treat: { on: true, acc: 0 }
+        water: { on: true, acc: 0 },
+        light: { on: true }, air: { on: true }, treat: { on: true, acc: 0 },
+        sell: { on: true, acc: 0 },
+        trim: { on: true, acc: 0 },
+        /* 恒温：按缸里全部品种的适温区间自动校准加热棒（见 tempPlan） */
+        temp: { on: true, acc: 0 }
       },
+      /* 新档直接标成最新迁移版本：否则第一次 update 会跑一遍"旧存档升级"，
+       * 把玩家开局刚关掉的自动化重新打开。 */
+      autoV: 6,
       aqua: { slope: 'flat', rock: { style: 'pebble', color: '#46595c', size: 1, count: 4 } },
-      temp: 23.6, ammonia: 5, nitrate: 10, oxygen: 88, algae: 6, suspended: 0,
+      temp: 23.6, ammonia: 5, nitrate: 10, oxygen: 88, suspended: 0,
       creatures: [], foods: [], events: [], selected: null,
-      stats: { fed: 0, births: 0, deaths: 0, changes: 0, trims: 0, sold: 0, sick: 0, cured: 0 },
+      stats: { fed: 0, births: 0, deaths: 0, changes: 0, trims: 0, sold: 0, sick: 0, cured: 0, released: 0 },
+      /* 繁殖模式：natural 自然 / free 自由 / off 锁定 / select 选育（见 breedGate）。
+       * breedFree 只是派发字段（老壳与老测试还在读），真值永远是 breedMode。 */
+      breedMode: 'natural', breedMig: 1, breedFree: false,
+      /* 生态分：放归换来的贡献值，纯荣誉，不参与经济 */
+      eco: 0,
+      /* 周报：base 是本周起点快照，report 是最近一份已结算的报告 */
+      weekBase: null, weekReport: null,
+      /* 近 7 天的水质采样（0-100），品相里占 20% */
+      waterHist: [],
       lastFeedAt: -999, lastCareAt: -999, lastReal: Date.now(),
       pointer: { x: 0.5, y: 0.5, active: false }, mode: 'feed'
     };
@@ -174,22 +218,44 @@
   /* ---------- 操作 ---------- */
   function absMinutes(s) { return s.day * 1440 + s.minutes; }
 
-  function addCreature(s, specId) {
+  /* 草毯铺满缸底：丛数按缸体实际宽度 / 深度算，一丛覆盖约 5 个世界单位；
+   * 整片按丛数打 55 折，比一丛一丛买划算，但总量仍随缸变大而变贵。 */
+  var CARPET_DISCOUNT = 0.55;
+  function carpetPlan(s) {
+    var t = D.tank(s);
+    var cols = clamp(Math.round(t.w / 5.2), 3, 6);
+    var rows = t.d >= 6.4 ? 2 : 1;
+    return { cols: cols, rows: rows, n: cols * rows };
+  }
+  function carpetPrice(sp, plan) {
+    return Math.max(1, Math.round(sp.price * plan.n * CARPET_DISCOUNT));
+  }
+
+  function addCreature(s, specId, opt) {
     var sp = D.get(specId);
     if (!sp) return { ok: false, msg: '没有这个品种' };
     if (sp.kind === 'gear') return buyGear(s, specId);
-    /* 头数上限不能写死 48：s.creatures 里还包含水草，缸里种一片草就能把上限吃光，
-     * 表现就是「明明是大缸却提示太挤」。改成只数活体（鱼 / 螺虾），
-     * 并按缸体容量缩放——90cm 缸约 27 头，200cm 缸约 65 头。 */
-    var animals = 0;
-    for (var ai = 0; ai < s.creatures.length; ai++) {
-      var asp = D.get(s.creatures[ai].specId);
-      if (asp && asp.kind !== 'plant') animals++;
+    opt = opt || {};
+    /* 铺满缸底：前景草按缸体宽度拆成一片「草毯」（多个丛组成一个个体），
+     * 价格按丛数打折。整片只占一条居民记录，修剪 / 卖出仍按一个个体算。 */
+    if (opt.carpet && sp.kind === 'plant' && sp.carpetable) {
+      var plan = carpetPlan(s);
+      var total = carpetPrice(sp, plan);
+      if (s.coins < total) return { ok: false, msg: '铺满缸底要 ' + total + ' 币，还差点' };
+      s.coins -= total;
+      var cc = makeCreature(s, specId, { carpet: plan.n, x: .5, h: sp.maxH * .82 });
+      cc.carpetCols = plan.cols;
+      cc.carpetRows = plan.rows;
+      cc.zd = .5;
+      cc.name = sp.name + '草毯';
+      s.creatures.push(cc);
+      s.dex = s.dex || {};
+      s.dex[specId] = 1;
+      pushEvent(s, '铺下了一片' + sp.name + '草毯（' + plan.n + ' 丛），缸底绿起来了。', 'good');
+      return { ok: true, msg: sp.name + ' 草毯已铺满缸底 · ' + plan.n + ' 丛 / ' + total + ' 币', id: cc.id };
     }
-    var headCap = Math.round(clamp(13 * D.tank(s).cap, 12, 80));
-    if (animals >= headCap) {
-      return { ok: false, msg: '缸里太挤了（' + animals + '/' + headCap + '），先分一些成员出去吧' };
-    }
+    /* 「太挤」的唯一判据是生物负载（下面的 capacity*1.12 检查）：
+     * 头数上限已删除——小鱼 bioload 低，负载没超就不该拦着加鱼。 */
     if (s.coins < sp.price) return { ok: false, msg: '贝壳币不够，再养一会儿就好' };
     var load = bioLoad(s), capacity = capacityOf(s);
     var add = sp.bioload * 0.6;
@@ -212,6 +278,13 @@
     if (sp.kind === 'fish') pushEvent(s, '新成员入缸：' + sp.name + '，' + sp.tags[0] + '。', 'good');
     else if (sp.kind === 'plant') pushEvent(s, '种下了一株' + sp.name + '。', 'good');
     else pushEvent(s, sp.name + '沿着缸壁慢慢爬了进来。', 'good');
+    /* 适温提醒：七彩神仙在 25℃ 里 4 天就会「体质衰竭」，而入缸那一刻
+     * 没有任何提示——玩家只能对着健康条一点点掉到 0。进缸就说清楚。 */
+    if (sp.temp && sp.kind !== 'plant' && (s.temp < sp.temp[0] - 0.2 || s.temp > sp.temp[1] + 0.2)) {
+      pushEvent(s, sp.name + ' 喜欢 ' + sp.temp[0] + '–' + sp.temp[1] + '℃，缸里现在是 ' +
+        s.temp.toFixed(1) + '℃（' + (s.temp < sp.temp[0] ? '偏低' : '偏高') +
+        '），一直这样会慢慢消瘦。', 'warn');
+    }
     return { ok: true, msg: sp.name + ' 已入缸', id: c.id };
   }
 
@@ -279,7 +352,7 @@
     var effect = '';
     if (id === 'filter') { s.filterOn = true; s.ammonia *= 0.65; effect = '氨氮立刻下降，硝化系统开始工作'; }
     if (id === 'air') { s.airOn = true; s.oxygen = clamp(s.oxygen + 14, 0, 100); effect = '气泡升起，溶氧提升了'; }
-    if (id === 'light') { s.lightOn = true; effect = '灯亮了，水草开始光合、缸壁也更容易长藻'; }
+    if (id === 'light') { s.lightOn = true; effect = '灯亮了，水草开始光合作用'; }
     if (id === 'heater') {
       s.heaterOn = true; s.temp = clamp(s.temp + 1.2, 12, 34);
       effect = '加热棒启动，正把水温拉向 ' + s.targetTemp + '℃';
@@ -296,7 +369,10 @@
       var gk = D.get(key);
       return { ok: false, msg: gk && gk.decor ? '先在商店「造景」里添加一件' : '先在「设备」里买入并安装' };
     }
-    if (key === 'light') s.lightOn = !s.lightOn;
+    /* 手动开关灯要"顶得住"日照自动化：否则 automation() 下一个 tick 就按
+     * 时段把它改回去，表现为「水草灯怎么都开不了 / 关不掉」。
+     * 这里记一个手动标记，自动化只在跨过 6:00 / 19:00 边界时重新接管。 */
+    if (key === 'light') { s.lightOn = !s.lightOn; s.lightManual = true; }
     else if (key === 'filter') s.filterOn = !s.filterOn;
     else if (key === 'air') s.airOn = !s.airOn;
     else if (key === 'heater') s.heaterOn = !s.heaterOn;
@@ -305,7 +381,7 @@
     return { ok: true, msg: '' };
   }
 
-  function feed(s, foodId, x, portions) {
+  function feed(s, foodId, x, portions, viaAuto) {
     /* foodId 可以是单个 id，也可以是 id 数组（自动喂食支持勾选多种饲料）。
      * portions 是份数倍率：管家按缸里头数自动加量，手投默认 1 份。 */
     var ids = Array.isArray(foodId) ? foodId : [foodId];
@@ -315,7 +391,7 @@
     if (absMinutes(s) - s.lastFeedAt < 18) return { ok: false, msg: '刚撒过，等鱼儿吃一会儿' };
     s.lastFeedAt = absMinutes(s);
     var cx = clamp(x == null ? 0.5 : x, 0.05, 0.95);
-    var mult = clamp(Math.round(portions || 1), 1, 4);
+    var mult = Math.max(1, Math.round(portions || 1));   // 手投一般 1 份；管家按头数放量不设上限
     for (var fi = 0; fi < foods.length; fi++) {
       var f = foods[fi];
       // 多种饲料混投时各占一段水面，避免全叠在一起
@@ -336,7 +412,7 @@
     s.startleSeq = (s.startleSeq || 0) + 1;
     s.startle = { id: s.startleSeq, x: cx, clock: .9 };
     var nm = foods.map(function (o) { return o.name; }).join('、');
-    if (s.stats.fed % 3 === 1) pushEvent(s, '撒下' + nm + '，水面泛起一阵小小的骚动。');
+    if (s.stats.fed % 3 === 1) pushEvent(s, viaAuto ? '管家按时撒下' + nm + '，水面泛起一阵小小的骚动。' : '撒下' + nm + '，水面泛起一阵小小的骚动。', viaAuto ? 'auto' : 'info');
     return { ok: true, msg: '投喂了' + nm };
   }
 
@@ -344,29 +420,27 @@
     if (absMinutes(s) - s.lastCareAt < 10) return { ok: false, msg: '刚维护过，缓一缓' };
     s.lastCareAt = absMinutes(s);
     s.nitrate *= 0.40; s.ammonia *= 0.46; s.suspended *= 0.30;
-    s.algae *= 0.86; s.oxygen = clamp(s.oxygen + 12, 0, 100);
+    s.oxygen = clamp(s.oxygen + 12, 0, 100);
     s.temp -= 0.4; s.stats.changes++;
     s.startleSeq = (s.startleSeq || 0) + 1;
     s.startle = { id: s.startleSeq, x: .5, clock: 2.2, all: true };
-    pushEvent(s, '换掉了约三分之一的水，硝酸盐明显下降。', 'good');
+    pushEvent(s, '换掉了约三分之一的水，硝酸盐明显下降。', 'auto');   // 例行维护归管家类，别挤进「好消息」
     return { ok: true, msg: '换水完成，清爽多了' };
   }
 
-  function scrub(s) {
-    s.algae = clamp(s.algae * 0.30 - 1, 0, 100);
-    s.startleSeq = (s.startleSeq || 0) + 1;
-    s.startle = { id: s.startleSeq, x: .5, clock: 1.8, all: true };
-    pushEvent(s, '擦掉了缸壁上的藻斑，视野又清亮了。', 'good');
-    return { ok: true, msg: '缸壁擦干净了' };
-  }
-
-  function trimPlant(s, id) {
+  function trimPlant(s, id, viaAuto) {
     var c = find(s, id), sp = c && D.get(c.specId);
     if (!c || !sp || sp.kind !== 'plant') return { ok: false, msg: '这不是水草' };
-    c.h = Math.max(0.04, c.h * 0.48);
+    if (sp.spread) {
+      /* 匍匐型（莫斯/矮珍珠）：剪的是铺开层——spread 回落、株高轻修，之后会重新爬满 */
+      c.spread = Math.max(0.4, (c.spread || 1) * 0.55);
+      c.h = Math.max(0.03, c.h * 0.8);
+    } else {
+      c.h = Math.max(0.04, c.h * 0.48);
+    }
     c.yellow = Math.max(0, c.yellow - 0.2);
     s.coins += 4; s.stats.trims++;
-    pushEvent(s, '修剪了' + sp.name + '，剪下来的部分换到 4 枚贝壳币。', 'good');
+    pushEvent(s, (viaAuto ? '管家自动修剪了' : '修剪了') + sp.name + '，剪下来的部分换到 4 枚贝壳币。', viaAuto ? 'auto' : 'good');
     return { ok: true, msg: sp.name + ' 修剪好了' };
   }
 
@@ -376,20 +450,27 @@
     var sp = D.get(c.specId);
     if (!sp) return null;
     var season = D.season(s.day);
-    var sizeR = c.kind === 'plant' ? clamp(c.h / sp.maxH, 0.08, 1.15) : clamp(c.sizeCm / sp.size[1], 0.08, 1.30);
+    var sizeR = c.kind === 'plant' ? clamp((c.h / sp.maxH) * (sp.spread ? 0.55 : 1) + (sp.spread ? (c.spread || 0) * 0.45 : 0), 0.08, 1.15) : clamp(c.sizeCm / sp.size[1], 0.08, 1.30);
     var sizeF = 0.42 + 0.88 * sizeR;
     var stage = D.stageOf(c);
-    var ageF = stage === '幼体' ? 0.75 : stage === '亚成体' ? 0.95 : stage === '成体' ? 1.18 :
-      stage === '老年' ? 0.52 : stage === '成熟' ? 1.14 : 0.92;
+    /* 养成回报：成体/成熟大幅加成——好好养的成体应明显高于买入价（原 1.18 太低，
+     * 乘完总系数 0.62 后成体几乎原价卖出，养功没有回报感） */
+    var ageF = stage === '幼体' ? 0.80 : stage === '亚成体' ? 1.05 : stage === '成体' ? 1.65 :
+      stage === '老年' ? 0.60 : stage === '成熟' ? 1.50 : 1.00;
     var healthF = 0.35 + 0.65 * clamp(c.health, 0, 1);
     var sickF = c.disease >= 2 ? 0.42 : c.disease === 1 ? 0.70 : 1;
     var nameF = c.name ? 1.06 : 1;
-    var price = Math.max(2, Math.round(sp.price * sizeF * ageF * healthF * sickF * season.sell * nameF * 0.62));
+    /* 品相：体型 + 健康 + 近 7 天水质，再把亲本底分算进去（见 qualityOf）。
+     * 售价只给 0.75–1.25 的窄区间，避免"刷品相"把经济曲线拉飞。 */
+    var q = qualityOf(s, c);
+    var qF = 0.75 + 0.5 * q / 100;
+    var price = Math.max(2, Math.round(sp.price * sizeF * ageF * healthF * sickF * season.sell * nameF * qF * 0.95));
     return { price: price, sizeF: sizeF, ageF: ageF, healthF: healthF, sickF: sickF,
-      seasonF: season.sell, season: season.name, stage: stage, base: sp.price };
+      seasonF: season.sell, season: season.name, stage: stage, base: sp.price,
+      quality: q, qualityTier: qualityTier(q), qualityF: qF };
   }
 
-  function sellCreature(s, id) {
+  function sellCreature(s, id, quiet) {
     var c = find(s, id), sp = c && D.get(c.specId);
     if (!c || !sp) return { ok: false, msg: '找不到这位成员' };
     var q = appraise(s, c);
@@ -397,7 +478,7 @@
     s.creatures = s.creatures.filter(function (o) { return o.id !== id; });
     if (s.selected === id) s.selected = null;
     s.stats.sold = (s.stats.sold || 0) + 1;
-    pushEvent(s, D.displayName(c) + '（' + sp.name + '）以 ' + q.price + ' 币转出：' +
+    if (!quiet) pushEvent(s, D.displayName(c) + '（' + sp.name + '）以 ' + q.price + ' 币转出：' +
       q.season + '季行情 ' + Math.round(q.seasonF * 100) + '%、' + q.stage + '、健康 ' + Math.round(c.health * 100) + '%。', 'good');
     return { ok: true, msg: '已转出，' + q.season + '季成交价 ' + q.price + ' 币' };
   }
@@ -510,8 +591,8 @@
       return [clamp(r[0] + rnd(-jitter, jitter), .05, .95),
               clamp(r[1] + rnd(-jitter, jitter), .12, .90), r[2]];
     });
-    // 水草按槽位重排（只动已有的水草，不新增）
-    var plants = s.creatures.filter(function (c) { return c.kind === 'plant' && !D.get(c.specId).floating; });
+    // 水草按槽位重排（只动已有的水草，不新增；草毯本来就铺满缸底，不参与槽位）
+    var plants = s.creatures.filter(function (c) { return c.kind === 'plant' && !c.carpet && !D.get(c.specId).floating; });
     plants.forEach(function (c, i) {
       var slot = sc.plants[i % sc.plants.length];
       c.x = clamp(slot[0] + rnd(-.015, .015), .05, .95);
@@ -573,7 +654,29 @@
     // 日照灯光：6:00–19:00 自动开关水草灯
     if (a.light && a.light.on) {
       var want = hour >= 6 && hour < 19;
-      if (want !== !!s.lightOn) s.lightOn = want;
+      /* 只在「跨过开关灯时刻」时动手：以前是每 tick 都对齐，玩家手动开/关灯
+       * 会被瞬间改回去（水草灯"点了没反应"的真因）。
+       * 手动优先，直到下一个边界再把控制权交还自动化。 */
+      if (s._lightAutoWant !== want) {
+        s._lightAutoWant = want;
+        s.lightManual = null;                       // 边界到了：恢复自动
+        if (want !== !!s.lightOn) s.lightOn = want;
+      }
+    } else {
+      s._lightAutoWant = null;                      // 关掉日照自动化后不再记忆
+    }
+    // 自动修剪：每天最多剪 2 株成熟水草（≥85% 成熟高度），收成换贝壳币
+    if (a.trim && a.trim.on) {
+      a.trim.acc = (a.trim.acc || 0) + days;
+      if (a.trim.acc >= 1) {
+        a.trim.acc = 0;
+        var mature = s.creatures.filter(function (c) {
+          var psp = c.kind === 'plant' && !c.carpet && D.get(c.specId);
+          if (!psp) return false;
+          return psp.spread ? (c.spread || 0) >= 0.8 : c.h >= psp.maxH * 0.85;
+        });
+        for (var ti = 0; ti < mature.length && ti < 2; ti++) trimPlant(s, mature[ti].id, true);
+      }
     }
     // 智能增氧：溶氧偏低自动开气泵，恢复后自动关
     if (a.air && a.air.on && s.equipment.air) {
@@ -581,10 +684,30 @@
        * 多数鱼 oxygenNeed*100+18 落在 78~93，所以 75 就该补氧，90 以上再停。 */
       if (s.oxygen < 75 && !s.airOn) {
         s.airOn = true; s._smartAir = true;
-        pushEvent(s, '溶氧偏低，智能增氧自动打开了气泵。', 'info');
+        pushEvent(s, '溶氧偏低，智能增氧自动打开了气泵。', 'auto');
       } else if (s._smartAir && s.oxygen > 90 && s.airOn) {
         s.airOn = false; s._smartAir = false;
-        pushEvent(s, '溶氧已充足，智能增氧关掉了气泵。', 'info');
+        pushEvent(s, '溶氧已充足，智能增氧关掉了气泵。', 'auto');
+      }
+    }
+    /* 恒温：按缸内全部品种的适温交集校准加热棒，每 6 小时（0.25 天）看一次。
+     * 只在水温设定真的需要变（差 ≥0.5℃）时才动手，避免每一 tick 刷日志；
+     * 冷热鱼混养导致交集为空时，保耐性最低的品种，并在日志里点名谁受不了。 */
+    if (a.temp && a.temp.on) {
+      a.temp.acc = (a.temp.acc || 0) + days;
+      if (a.temp.acc >= 0.25) {
+        a.temp.acc = 0;
+        if (s.heaterOn && s.equipment.heater) {
+          var tp = tempPlan(s);
+          if (tp && Math.abs(tp.target - s.targetTemp) >= 0.5) {
+            s.targetTemp = tp.target;
+            pushEvent(s, tp.conflict && tp.conflict.length
+              ? '恒温把加热棒调到 ' + tp.target + '℃，先保' + tp.keeper.name + '（适温 ' +
+                tp.keeper.temp[0] + '–' + tp.keeper.temp[1] + '℃）；' + tp.conflict.join('、') +
+                '受不了这个温度，最好分开养。'
+              : '恒温把加热棒调到 ' + tp.target + '℃：缸里所有品种的适温区间都覆盖这里。', 'auto');
+          }
+        }
       }
     }
     // 定时喂食：按缸里头数自动加量，否则十几条鱼抢 8 片薄片会长期处于半饥饿
@@ -594,25 +717,40 @@
         a.feed.acc = 0;
         var heads = 0;
         s.creatures.forEach(function (c) { if (c.kind !== 'plant') heads++; });
-        var portions = clamp(Math.round(heads / 5), 1, 4);
-        feed(s, a.feed.foodIds && a.feed.foodIds.length ? a.feed.foodIds : [a.feed.foodId || 'flake'],
-          rnd(.2, .8), portions);
+        /* 份数无上限：按头数线性放量（约 5 头 1 份），鱼再多也人人有得吃 */
+        var portions = Math.max(1, Math.round(heads / 5));
+        var autoFoods = (a.feed.foodIds && a.feed.foodIds.length ? a.feed.foodIds.slice() : [a.feed.foodId || 'flake']);
+        /* 缸里有吃藻的成员就自动补螺旋藻片（没勾也会补，避免它们饿瘦） */
+        if (needsWafer(s) && autoFoods.indexOf('wafer') < 0) autoFoods.push('wafer');
+        feed(s, autoFoods, rnd(.2, .8), portions, true);
       }
     }
-    // 定时换水
+    // 自动卖鱼：成体照常留着繁殖，只在进入老年前 1 天（老年 = 寿命 × 82%）落袋；
+    // 已经老年的（贬值 0.6×）也一并转出止损
+    if (a.sell && a.sell.on) {
+      a.sell.acc = (a.sell.acc || 0) + days;
+      if (a.sell.acc >= 0.5) {
+        a.sell.acc = 0;
+        var asold = 0, aearned = 0;
+        for (var si = s.creatures.length - 1; si >= 0; si--) {
+          var ac = s.creatures[si];
+          var asp2 = D.get(ac.specId);
+          if (!asp2 || asp2.kind !== 'fish' || !asp2.lifespan) continue;
+          var seniorAt = asp2.lifespan * 0.82;
+          var due = ac.ageDays >= seniorAt - 1 || D.stageOf(ac) === '老年';
+          if (due) {
+            aearned += appraise(s, ac).price;
+            sellCreature(s, ac.id, true);
+            asold++;
+          }
+        }
+        if (asold) pushEvent(s, '管家自动转出 ' + asold + ' 条临老年鱼，入账 ' + aearned + ' 币。', 'auto');
+      }
+    }
+    // 自动换水：综合水质跌破 85 分即触发（替代旧的固定 5 天间隔；换水本身有冷却防连刷）
     if (a.water && a.water.on) {
-      a.water.acc = (a.water.acc || 0) + days;
-      if (a.water.acc >= (a.water.everyDays || 5)) {
-        a.water.acc = 0;
-        if (waterChange(s).ok) pushEvent(s, '管家按时完成了自动换水。', 'good');
-      }
-    }
-    // 定时擦藻：藻多才擦
-    if (a.scrub && a.scrub.on) {
-      a.scrub.acc = (a.scrub.acc || 0) + days;
-      if (a.scrub.acc >= 4) {
-        a.scrub.acc = 0;
-        if (s.algae > 22) { scrub(s); pushEvent(s, '管家擦了一遍缸壁的藻。', 'good'); }
+      if (waterQuality(s) < 85) {
+        if (waterChange(s).ok) pushEvent(s, '管家检测到水质跌破 85 分，自动换了三分之一的水。', 'auto');
       }
     }
     // 自动下药：每两天巡一遍，有病鱼且够钱就治
@@ -622,12 +760,12 @@
         a.treat.acc = 0;
         var sick = 0;
         s.creatures.forEach(function (c) { if (c.disease > 0) sick++; });
-        if (sick > 0 && s.coins >= 40) treatTank(s);
+        if (sick > 0 && s.coins >= 40) treatTank(s, true);
       }
     }
   }
 
-  function treatTank(s) {
+  function treatTank(s, viaAuto) {
     var cost = 40;
     var sick = s.creatures.filter(function (c) { return c.disease > 0; });
     if (!sick.length) return { ok: false, msg: '缸里没有生病的成员' };
@@ -637,7 +775,7 @@
     s.stats.cured = (s.stats.cured || 0) + sick.length;
     s.startleSeq = (s.startleSeq || 0) + 1;
     s.startle = { id: s.startleSeq, x: .5, clock: 2.0, all: true };
-    pushEvent(s, '下了一次药，' + sick.length + ' 位成员恢复活力。', 'good');
+    pushEvent(s, (viaAuto ? '管家自动下药，' : '下了一次药，') + sick.length + ' 位成员恢复活力。', viaAuto ? 'auto' : 'good');
     return { ok: true, msg: '治疗完成，' + sick.length + ' 位康复' };
   }
 
@@ -646,7 +784,32 @@
     return null;
   }
 
-  function setSpeed(s, v) { s.speed = v; }
+  /* 繁殖模式切换：主页三档按钮与 home_cmd 都走这里，保证日志与存档一致 */
+  function setBreedMode(s, mode) {
+    if (!BREED_MODES[mode]) return { ok: false, msg: '没有这个繁殖模式' };
+    if (breedModeOf(s) === mode) return { ok: true, msg: '已经是「' + BREED_MODES[mode].name + '」' };
+    s.breedMode = mode;
+    s.breedFree = mode === 'free';
+    pushEvent(s, '繁殖模式改为「' + BREED_MODES[mode].name + '」：' + BREED_MODES[mode].desc + '。', 'info');
+    return { ok: true, msg: '繁殖模式：' + BREED_MODES[mode].name };
+  }
+
+  /* 本周至今（供主页卡片）：上周报告从 weekReport 取 */
+  function weekStats(s) {
+    var wb = s.weekBase;
+    if (!wb) return null;
+    return {
+      startDay: wb.day, span: Math.max(0, s.day - wb.day),
+      births: Math.max(0, (s.stats.births || 0) - wb.births),
+      deaths: Math.max(0, (s.stats.deaths || 0) - wb.deaths),
+      sold: Math.max(0, (s.stats.sold || 0) - wb.sold),
+      coins: Math.round(s.coins - wb.coins),
+      water: wb.wqN ? Math.round(wb.wqSum / wb.wqN) : Math.round(waterQuality(s)),
+      last: s.weekReport || null
+    };
+  }
+
+  function setSpeed(s, v) { s.speed = clamp(Math.round(finite(v, 100)), 1, 6000); }
   function setPaused(s, v) { s.paused = !!v; }
   function setLightLevel(s, v) { s.lightLevel = clamp(v, 0.18, 1.30); }
   function setTargetTemp(s, v) { s.targetTemp = clamp(v, 20, 30); }
@@ -691,13 +854,11 @@
     s.ammonia = clamp(s.ammonia, 0, 100);
 
     // 溶氧：光合 + 水面交换 + 设备 - 呼吸 - 夜间水草耗氧
-    var oxyUse = 0, graze = 0;
+    var oxyUse = 0;
     s.creatures.forEach(function (c) {
       var sp = D.get(c.specId);
       if (!sp) return;
       if (sp.kind !== 'plant') oxyUse += sp.oxygenNeed * clamp(c.sizeCm / sp.size[1], 0.5, 1.4);
-      if (sp.algaeEat) graze += sp.algaeEat;
-      if (sp.algae) graze += sp.algae * (sp.graze || 0.6);
     });
     var oxyCap = 100 - Math.max(0, s.temp - 26) * 3.2;
     var photo = mass * light * days * 11;
@@ -705,11 +866,6 @@
     var surface = (oxyCap - s.oxygen) * days * 0.9;
     s.oxygen = clamp(s.oxygen + photo + surface + (s.airOn ? days * 20 : 0) +
       (s.filterOn ? days * 6 : 0) - resp, 0, 100);
-
-    // 藻类：光强 × 营养盐 ×（1 - 水草竞争）- 食藻生物
-    var comp = clamp(mass * 0.24, 0, 0.86);
-    s.algae = clamp(s.algae + (light * (0.35 + s.nitrate / 70) * (1 - comp) * days * 15) -
-      graze * days * 2.4 - (s.filterOn ? days * 0.5 : 0), 0, 100);
 
     // 悬浮微粒缓慢沉降 / 被过滤
     s.suspended = clamp(s.suspended - days * (s.filterOn ? 12 : 3.5), 0, 100);
@@ -738,6 +894,18 @@
     s.foods = alive;
   }
 
+  /* 藻类系统下线后，原来靠缸壁藻膜过活的成员（小精灵、螺、虾、黑玛丽）只剩
+   * 螺旋藻片这一条路。管家喂食时按需自动补一份藻片，不用玩家自己去勾饲料；
+   * 判断看「会不会啃藻」而不是当前饿不饿，免得饿到半死才补。 */
+  function needsWafer(s) {
+    for (var i = 0; i < s.creatures.length; i++) {
+      var sp = D.get(s.creatures[i].specId);
+      if (!sp || sp.kind === 'plant') continue;
+      if (sp.algae > 0 || sp.algaeEat > 0 || (sp.diet && sp.diet.indexOf('algae') >= 0)) return true;
+    }
+    return false;
+  }
+
   function canEat(sp, c, f) {
     if (sp.kind === 'invert') {
       if (f.state === 'rest') return sp.leftover > 0.15;
@@ -753,13 +921,70 @@
 
   /* ---------- 生物 ---------- */
   function waterQuality(s) {
-    return clamp(100 - s.ammonia * 1.05 - s.nitrate * 0.34 - s.algae * 0.22 - s.suspended * 0.4, 0, 100);
+    return clamp(100 - s.ammonia * 1.05 - s.nitrate * 0.34 - s.suspended * 0.4, 0, 100);
   }
 
   function tempComfort(sp, temp) {
     if (temp >= sp.temp[0] && temp <= sp.temp[1]) return 1;
     var d = temp < sp.temp[0] ? sp.temp[0] - temp : temp - sp.temp[1];
     return clamp(1 - d * 0.14, 0.12, 1);
+  }
+
+  /* 缸内适温：把所有非水草的适温区间求交集，取交集的低温端作为恒温目标。
+   * 区间内舒适度恒为 1，所以低温端对谁都不亏，还能多留一点溶氧
+   * （oxyCap 随水温升高而下降）。冷热鱼混养（七彩 27–32 配金鱼 16–24）
+   * 时交集为空，退化成「保最娇贵的那一种」——耐性最低的品种先保命，
+   * 同时回报保不住的品种名，让管家在日志里说清楚，而不是悄悄养死一边。 */
+  function tempPlan(s) {
+    var lo = -Infinity, hi = Infinity, soft = null;
+    s.creatures.forEach(function (c) {
+      var sp = D.get(c.specId);
+      if (!sp || sp.kind === 'plant' || !sp.temp) return;
+      if (sp.temp[0] > lo) lo = sp.temp[0];
+      if (sp.temp[1] < hi) hi = sp.temp[1];
+      var h = sp.hardiness != null ? sp.hardiness : 0.5;
+      if (!soft || h < soft.hard) soft = { sp: sp, hard: h };
+    });
+    if (!soft) return null;
+    if (lo <= hi) return { target: clamp(lo, 20, 30), lo: lo, hi: hi, keeper: null, conflict: null };
+    var target = clamp(soft.sp.temp[0], 20, 30), conflict = [];
+    s.creatures.forEach(function (c) {
+      var sp = D.get(c.specId);
+      if (!sp || sp.kind === 'plant' || !sp.temp) return;
+      if (target < sp.temp[0] - 0.01 || target > sp.temp[1] + 0.01) {
+        if (conflict.indexOf(sp.name) < 0) conflict.push(sp.name);
+      }
+    });
+    return { target: target, lo: lo, hi: hi, keeper: soft.sp, conflict: conflict };
+  }
+
+  /* 死因：按死亡瞬刻各项风险的实际贡献排序，而不是「不是病就是体质衰竭」。
+   * 旧版只有氨氮 > 35、溶氧 < 42 这类极端值才单独报，温和的长期扣血一律
+   * 记为「体质衰竭」——25℃ 养七彩 4 天死，玩家拿到的唯一线索就是这四个字。
+   * 这里直接比大小，温度/饥饿/应激都能说清楚，也顺手把硝酸盐补上。 */
+  function deathCause(s, c, sp, maxAge) {
+    if (c.disease >= 2) return '病重不治';
+    if (c.ageDays > maxAge) return '寿终正寝';
+    var parts = {
+      ammo: s.ammonia > 22 ? (s.ammonia - 22) * 0.0075 : 0,
+      nitr: s.nitrate > 65 ? (s.nitrate - 65) * 0.003 : 0,
+      oxy: Math.max(0, sp.oxygenNeed * 100 + 18 - s.oxygen) * 0.0035,
+      temp: (1 - tempComfort(sp, s.temp)) * 0.55,
+      food: c.hunger < 0.13 ? (0.13 - c.hunger) * 0.4 : 0,
+      stress: c.stress * 0.28 + (c.disease ? 0.05 : 0)
+    };
+    var best = '', bestV = 0.02;
+    for (var k in parts) if (parts[k] > bestV) { bestV = parts[k]; best = k; }
+    if (best === 'ammo') return '氨氮过高';
+    if (best === 'nitr') return '硝酸盐过高';
+    if (best === 'oxy') return '溶氧不足';
+    if (best === 'temp') {
+      return '水温' + (s.temp < sp.temp[0] ? '偏低' : '偏高') +
+        '（' + s.temp.toFixed(1) + '℃，适温 ' + sp.temp[0] + '–' + sp.temp[1] + '℃）';
+    }
+    if (best === 'food') return '长期饥饿';
+    if (best === 'stress') return c.disease ? '久病体衰' : '应激过度';
+    return '体质衰竭';
   }
 
   function updateCreatures(s, mins, days, animDt) {
@@ -816,19 +1041,21 @@
           if (os && os.kind !== 'plant' && os.plantBite > 0 && Math.abs(o.x - c.x) < 0.12) grazed += os.plantBite;
         });
         if (grazed > 0) c.h = Math.max(0.03, c.h - grazed * days * 0.035 * sp.grazeRisk);
-        if (light < sp.lightNeed * 0.5) {
-          c.yellow = clamp(c.yellow + days * 0.055, 0, 1);
-          c.health = clamp(c.health - days * 0.045, 0, 1);
-        } else {
-          c.yellow = clamp(c.yellow - days * 0.035, 0, 1);
-          c.health = clamp(c.health + days * 0.03, 0, 1);
-        }
-        if (c.h < sp.maxH) {
+        /* 光照收支按「当天白天的平均光」结算（onNewDay 里一次），不能看当下这一刻：
+         * 夜里一定没光，逐帧判定等于每晚固定扣一次血，白天又补不满，
+         * 结果是不管灯开多久，水草都在以 ~0.01/天的速度掉健康，约 200 天整缸枯萎。 */
+        if (!night) { c.litSum = (c.litSum || 0) + light * days; c.litDays = (c.litDays || 0) + days; }
+        /* 匍匐型（三角莫斯/矮珍珠）：横着铺而不是竖着长——纵向封顶在成熟高度
+         * 的 55%，另一半生长量转成横向铺开（spread 0→1，渲染层横向 ×(1+1.6×spread)） */
+        var vCap = sp.spread ? sp.maxH * 0.55 : sp.maxH;
+        if (c.h < vCap) {
           var soil = D.substrate(s.substrate);
           var soilBoost = sp.root ? soil.plant : 1;
-          c.h = Math.min(sp.maxH, c.h + sp.growth * lf * nutrient * tf * c.health * soilBoost * D.season(s.day).growth * days);
+          c.h = Math.min(vCap, c.h + sp.growth * lf * nutrient * tf * c.health * soilBoost * D.season(s.day).growth * days);
         }
-        c.behavior = c.h >= sp.maxH * 0.97 ? (sp.floating ? '已铺满水面，正在遮光' : '顶到水面了，该修剪啦')
+        if (sp.spread) c.spread = Math.min(1, (c.spread || 0) + sp.growth * lf * nutrient * tf * c.health * days * 4);   // 铺开比长高快一截
+        c.behavior = sp.spread && (c.spread || 0) >= 1 ? '已铺成一片绒毯'
+          : c.h >= sp.maxH * 0.97 ? (sp.floating ? '已铺满水面，正在遮光' : '顶到水面了，该修剪啦')
           : light < sp.lightNeed * 0.5 ? '光照不足，叶片发黄徒长'
             : grazed > 0 ? '正被啃食，生长放缓'
               : sp.growth > 0.035 ? '快速抽新枝' : sp.growth < 0.01 ? '几乎看不出在长' : '稳步长新叶';
@@ -839,10 +1066,6 @@
       /* ===== 鱼 / 螺虾：饥饿、健康、生长 ===== */
       var hungerRate = sp.kind === 'fish' ? sp.appetite : 0.55;
       c.hunger = clamp(c.hunger - hungerRate * days * 0.5, 0, 1);
-
-      // 刮藻充饥
-      if (sp.algaeEat > 0 && s.algae > 8) c.hunger = clamp(c.hunger + sp.algaeEat * days * 0.42, 0, 1);
-      if (sp.kind === 'invert' && sp.algae > 0 && s.algae > 8) c.hunger = clamp(c.hunger + sp.algae * days * 0.34, 0, 1);
 
       /* ===== 疾病：水质差 / 温差 / 应激 / 过密会诱发，状态好时也能自己缓过来 ===== */
       var pressure = (s.ammonia / 55 + s.nitrate / 150 + (100 - s.oxygen) / 180 +
@@ -906,8 +1129,7 @@
 
       if (c.health <= 0.001) {
         dead.push(c.id); s.ammonia += (sp.bioload * 4 + 4) / waterFactor(s);
-        var cause = c.disease >= 2 ? '病重不治' : c.ageDays > maxAge ? '寿终正寝' :
-          lowOxygen ? '溶氧不足' : s.ammonia > 35 ? '氨氮过高' : c.disease ? '久病体衰' : '体质衰竭';
+        var cause = deathCause(s, c, sp, maxAge);
         pushEvent(s, D.displayName(c) + '（' + sp.name + '）' + cause + '，活了 ' + Math.floor(c.ageDays) + ' 天。', 'bad');
         s.stats.deaths++;
         continue;
@@ -987,7 +1209,9 @@
          * 胆小的鱼弹开躲远再回来，胆大的照旧；整缸惊扰时谁都躲。
          * 每个惊扰源只对同一条鱼生效一次（lastStartle 记住已响应的源）。 */
         if (s.startle && s.startle.clock > 0 && c.lastStartle !== s.startle.id) {
-          var skittish = s.startle.all || sp.bold < .72;
+          /* 个体性格微调胆量：胆小的比同种更容易惊，胆大的反之（只影响表现，不影响生死） */
+          var temperF = c.temper === 'timid' ? 1.12 : c.temper === 'bold' ? 0.88 : 1;
+          var skittish = s.startle.all || sp.bold * temperF < .72;
           var near = s.startle.all || Math.abs(c.x - s.startle.x) < .52;
           if (skittish && near) {
             c.lastStartle = s.startle.id;
@@ -1146,7 +1370,7 @@
           else if (c.state === 'dart') c.behavior = '猛地窜了出去，又慢了下来';
         else if (c.state === 'forage') c.behavior = '拱着底砂翻找食物';
         else if (sp.activity === 'night' && night) c.behavior = '夜间翻砂找食';
-        else if (sp.algaeEat > 0.8) c.behavior = '贴着缸壁刮食藻膜';
+        else if (sp.algaeEat > 0.8) c.behavior = '贴着缸底翻找螺旋藻片';
         else if (sp.plantBite > 0.4) c.behavior = c.hunger < 0.55 ? '拱着底砂、啃两口水草' : '慢悠悠翻砂巡游';
         else if (n > 0 && sp.schooling > 0.6) c.behavior = '和同伴保持队形群游';
         else if (c.hunger < 0.3) c.behavior = '四处觅食，有点饿了';
@@ -1205,7 +1429,7 @@
         if (targetF) c.behavior = '爬向' + (targetF.state === 'rest' ? '沉底残饵' : '藻片');
         else if (c.state === 'rest') c.behavior = '趴在砂面上歇着';
         else if (c.state === 'dart') c.behavior = '尾扇一弹，向后弹射了一小段';
-        else if (s.algae > 18 && sp.algae > 0.4) c.behavior = '沿缸壁刮食藻膜';
+        else if (sp.algae > 0.4) c.behavior = '在缸底慢慢啃藻片';
         else if (sp.plantBite > 0.2) c.behavior = '啃食柔嫩的水草叶片';
         else if (sp.leftover > 0.5) c.behavior = '在底砂上清理碎屑';
         else c.behavior = '慢慢爬行';
@@ -1231,55 +1455,319 @@
     return c.sizeCm / sp.size[1];
   }
 
+  /* 水草：按「当天白天（6:00–19:00）的平均光照」结算一次缺光收支。
+   * 判据 avg < lightNeed*0.5 才算缺光，越缺扣得越狠；够光则回黄、回健康。
+   * 这样开灯/自然光充足时水草能长期稳住，只有真的长期阴暗才慢慢枯萎。 */
+  function settlePlantLight(s) {
+    s.creatures.forEach(function (c) {
+      if (c.kind !== 'plant') return;
+      var sp = D.get(c.specId);
+      if (!sp) return;
+      var span = c.litDays || 0;
+      var avg = span > 0.05 ? (c.litSum || 0) / span : null;
+      c.litSum = 0; c.litDays = 0;
+      if (avg == null) return;                 // 这一天没采到样（新种下/刚读档），先跳过
+      var need = Math.max(0.10, sp.lightNeed * 0.5);
+      if (avg < need) {
+        var deficit = clamp(1 - avg / need, 0, 1);
+        c.yellow = clamp(c.yellow + 0.05 + 0.10 * deficit, 0, 1);
+        c.health = clamp(c.health - (0.015 + 0.050 * deficit), 0, 1);
+        if (c.health < 0.5 && !c._lowNoted) {
+          c._lowNoted = true;
+          pushEvent(s, sp.name + ' 光照长期不足，叶片发黄、越长越慢，再这样下去会枯萎。', 'warn');
+        }
+      } else {
+        c.yellow = clamp(c.yellow - 0.08, 0, 1);
+        c.health = clamp(c.health + 0.05, 0, 1);
+        c._lowNoted = false;
+      }
+    });
+  }
+
+
+  /* ---------- 繁殖模式 / 品相 / 周报 / 放归 ----------
+   * 这几个系统共用一套"每日结算"的钩子（onNewDay），所以放一起。
+   * 设计口径见 docs/玩法设计-繁殖模式与养成循环.md。 */
+
+  var BREED_MODES = {
+    natural: { name: '自然繁殖', desc: '健康、水质、成体、密度、负载都达标才生' },
+    free: { name: '自由繁殖', desc: '只判冷却与成熟，一对就生；密度越高概率越低' },
+    off: { name: '锁定不繁殖', desc: '完全不生，鱼群数量稳住' },
+    select: { name: '择优选育', desc: '健康 ≥90%、水质 ≥75%、品相 ≥80 才配，后代更好' }
+  };
+  /* 季节对自然/选育的加成：春天是繁殖季，冬天几乎不生 */
+  var BREED_SEASON = [1.5, 1.2, 1.0, 0.4];
+  var LIVE_SOFT_CAP = 28;      // 自然/选育的密度软上限
+  var LIVE_HARD_CAP = 48;      // 所有模式的绝对硬顶
+
+  function breedModeOf(s) {
+    var m = s && s.breedMode;
+    if (m === 'free' || m === 'off' || m === 'select') return m;
+    /* 老存档 / 老壳只有布尔 breedFree：没写过 breedMode 时按它兜底 */
+    if (m == null && s && s.breedFree) return 'free';
+    return 'natural';
+  }
+
+  /* 近 7 天水质均值（0-1）：品相与周报都用它，避免被当天的瞬时值带偏 */
+  function waterAvg(s) {
+    var h = s.waterHist || [];
+    if (!h.length) return waterQuality(s) / 100;
+    var sum = 0;
+    h.forEach(function (v) { sum += v; });
+    return clamp(sum / h.length, 0, 1);
+  }
+  function noteWater(s) {
+    s.waterHist = s.waterHist || [];
+    s.waterHist.push(Math.round(waterQuality(s) * 10) / 10);
+    if (s.waterHist.length > 7) s.waterHist.shift();
+    s.waterAvg = Math.round(waterAvg(s) * 1000) / 1000;
+  }
+
+  /* 品相 0-100：体型 45% + 健康 35% + 近 7 天水质 20%，其中 75% 看当下、25% 看亲本底分。
+   * 底分占四分之一是有意的：条件再完美、血统平庸的鱼也上不了 80（选育门槛），
+   * 想突破就得先让好鱼生几代。不含随机数，同一只鱼的分数是稳定的（随健康浮动）。 */
+  function qualityOf(s, c) {
+    if (!c) return 0;
+    var sp = D.get(c.specId);
+    if (!sp) return 50;
+    var sizeR = clamp(stageRatio(c, sp), 0, 1);
+    var base = 100 * (0.45 * sizeR + 0.35 * clamp(c.health, 0, 1) + 0.20 * clamp(waterAvg(s), 0, 1));
+    var ped = c.pedigree == null ? 50 : clamp(c.pedigree, 0, 100);
+    return Math.round(clamp(base * 0.75 + ped * 0.25, 0, 100));
+  }
+  function qualityTier(q) { return q >= 80 ? '极品' : q >= 55 ? '优良' : '普通'; }
+
+  /* 繁殖闸门：返回 { ok, reason }，reason 是给主页状态行看的短句。
+   * 顺序按"玩家最该先解决的那个"排：模式 → 冷却 → 年龄 → 配对 → 名额 → 条件 → 概率。 */
+  function breedGate(s, c, ctx) {
+    var sp = D.get(c.specId);
+    if (!sp || sp.kind === 'plant') return { ok: false, reason: '' };
+    var mode = ctx.mode;
+    if (mode === 'off') return { ok: false, reason: '繁殖已锁定' };
+    var b = sp.breed || {};
+    if (c.breedCd > 0) return { ok: false, reason: '产后休息中（还需 ' + Math.ceil(c.breedCd) + ' 天）' };
+    var minAge = b.minAge || 30;
+    if (c.ageDays < minAge) return { ok: false, reason: '还没到繁殖年龄（' + Math.round(c.ageDays) + '/' + minAge + ' 天）' };
+    var group = sp.breedGroup || c.specId;
+    /* self 品种（螺虾）一条就行；其余必须凑够一对 */
+    var selfMode = b.mode === 'self';
+    if (selfMode ? ctx.byGroup[group] < 1 : ctx.byGroup[group] < 2) {
+      return { ok: false, reason: selfMode ? '同种只有这一条' : '同种只有这一条，凑不成对' };
+    }
+    if (ctx.live >= LIVE_HARD_CAP) return { ok: false, reason: '已到 ' + LIVE_HARD_CAP + ' 只硬顶' };
+    if (mode === 'free') {
+      /* 自由模式也要给密度留个刹车：越接近 48 概率越低，而不是突然硬停 */
+      var soft = clamp((LIVE_HARD_CAP - ctx.live) / 20, 0.15, 1);
+      if (!ctx.ignoreChance && Math.random() > soft) return { ok: false, reason: '密度偏高，这次没成' };
+      return { ok: true, reason: '' };
+    }
+    /* 以下自然 / 选育共用 */
+    if (!sp.breed || sp.breed.mode === 'none') return { ok: false, reason: '这个品种不繁殖' };
+    if (ctx.live >= LIVE_SOFT_CAP && !ctx.ignoreChance) return { ok: false, reason: '已满 ' + LIVE_SOFT_CAP + ' 只' };
+    var minHealth = mode === 'select' ? 0.90 : 0.75;
+    if (c.health < minHealth) {
+      return { ok: false, reason: '健康 ' + Math.round(c.health * 100) + '%（需 ≥ ' + Math.round(minHealth * 100) + '%）' };
+    }
+    if (c.hunger < 0.55) return { ok: false, reason: '太饿了（饥饿 ' + Math.round(c.hunger * 100) + '%）' };
+    var minWq = mode === 'select' ? 0.75 : 0.60;
+    if (ctx.wq < minWq) return { ok: false, reason: '水质 ' + Math.round(ctx.wq * 100) + '（需 ≥ ' + Math.round(minWq * 100) + '）' };
+    if (stageRatio(c, sp) < 0.82) return { ok: false, reason: '还没长成' };
+    if (mode === 'select') {
+      /* 阈值 80：健康成体在好水里大概 85+，品相平庸（体型小/底分低）的会被挡在门外。
+       * 用 70 的话几乎所有能过健康闸门的鱼都达标，这道门就形同虚设。 */
+      var q = qualityOf(s, c);
+      if (q < 80) return { ok: false, reason: '品相 ' + q + '（需 ≥ 80）' };
+    }
+    var loadNow = s.loadNow != null ? s.loadNow : bioLoad(s);
+    var capNow = s.capacityNow != null ? s.capacityNow : capacityOf(s);
+    if (loadNow + 0.6 > capNow * 0.85) {
+      return { ok: false, reason: '负载 ' + Math.round(loadNow) + '/' + Math.round(capNow) + ' 太满' };
+    }
+    if (ctx.ignoreChance) return { ok: true, reason: '' };
+    var chance = (b.chance || 0) * ctx.seasonF * (mode === 'select' ? 0.7 : 1);
+    if (Math.random() > chance) return { ok: false, reason: '这次没成，等下一轮' };
+    return { ok: true, reason: '' };
+  }
+
+  /* 主页状态行：不掷骰子（ignoreChance），把"第一只不达标的鱼"的原因说出来 */
+  function breedStatus(s) {
+    var mode = breedModeOf(s);
+    var season = D.season(s.day);
+    var byGroup = {}, live = 0;
+    s.creatures.forEach(function (c) {
+      if (c.kind === 'plant') return;
+      live++;
+      var gsp = D.get(c.specId);
+      var key = gsp && gsp.breedGroup ? gsp.breedGroup : c.specId;
+      byGroup[key] = (byGroup[key] || 0) + 1;
+    });
+    var ctx = {
+      mode: mode, byGroup: byGroup, live: live, wq: waterQuality(s) / 100,
+      seasonF: BREED_SEASON[season.id] || 1, ignoreChance: true
+    };
+    var ready = 0, reason = '', pairs = 0;
+    s.creatures.forEach(function (c) {
+      if (c.kind === 'plant') return;
+      var sp = D.get(c.specId);
+      if (!sp || !sp.breed || sp.breed.mode === 'none') return;
+      if (mode === 'off') return;
+      var g = breedGate(s, c, ctx);
+      if (g.ok) ready++;
+      else if (!reason && g.reason) reason = g.reason;
+    });
+    /* 成对数量（同组 ≥2 的对数）：只用来显示"几对" */
+    Object.keys(byGroup).forEach(function (k) { pairs += Math.floor(byGroup[k] / 2); });
+    return {
+      mode: mode, modeName: BREED_MODES[mode].name, desc: BREED_MODES[mode].desc,
+      live: live, hard: LIVE_HARD_CAP, soft: LIVE_SOFT_CAP,
+      pairs: pairs, ready: ready, reason: reason, season: season.name,
+      seasonF: BREED_SEASON[season.id] || 1
+    };
+  }
+
+  /* 择偶 / 遗传：子代从双亲各取一半，另有小概率跳出同组色型。
+   * 不做逐个体颜色混合（那要改渲染取色），只在同 breedGroup 的现有色型里挑。 */
+  function siblingsOf(sp) {
+    var group = sp.breedGroup || sp.id;
+    var sibs = [];
+    (D.creatures || []).forEach(function (x) {
+      if (x.kind === 'plant') return;
+      if ((x.breedGroup || x.id) === group) sibs.push(x);
+    });
+    return sibs;
+  }
+  function bestPartner(s, c, sp, mode) {
+    var group = sp.breedGroup || c.specId;
+    var cands = s.creatures.filter(function (o) {
+      if (o.id === c.id || o.kind === 'plant') return false;
+      var osp = D.get(o.specId);
+      return osp && (osp.breedGroup || o.specId) === group;
+    });
+    if (!cands.length) return null;
+    if (mode === 'select') {
+      cands.sort(function (a, b) { return qualityOf(s, b) - qualityOf(s, a); });
+    }
+    return cands[0];
+  }
+  function inheritSpec(c, partner, sp, mode) {
+    var sibs = siblingsOf(sp);
+    var mutate = mode === 'select' ? 0.12 : 0.06;
+    if (sibs.length > 1 && Math.random() < mutate) return pick(sibs).id;
+    if (partner && partner.specId !== c.specId && Math.random() < 0.5) return partner.specId;
+    return c.specId;
+  }
+
+  /* 放归：把多余的鱼放回自然，换生态分（荣誉）+ 一点路费。
+   * 只允许鱼；水草与螺虾是缸里的功能位，不走这条。 */
+  function releaseCreature(s, id) {
+    var c = find(s, id), sp = c && D.get(c.specId);
+    if (!c || !sp) return { ok: false, msg: '找不到这位成员' };
+    if (c.kind !== 'fish') return { ok: false, msg: '只有鱼可以放归' };
+    var stage = D.stageOf(c);
+    var eco = stage === '幼体' ? 3 : stage === '亚成体' ? 4 : 5;
+    s.eco = (s.eco || 0) + eco;
+    s.coins += Math.max(2, Math.round(sp.price * 0.1));
+    s.stats.released = (s.stats.released || 0) + 1;
+    s.creatures = s.creatures.filter(function (o) { return o.id !== id; });
+    if (s.selected === id) s.selected = null;
+    pushEvent(s, D.displayName(c) + ' 被放归到一片更大的水里，生态分 +' + eco + '。', 'good');
+    return { ok: true, msg: '已放归 · 生态分 +' + eco };
+  }
+
   /* ---------- 每日事件：繁殖 / 提示 ---------- */
   function onNewDay(s) {
+    settlePlantLight(s);          // 先把昨天白天的光照收支结掉，再谈繁殖
+    noteWater(s);                 // 每天留一个水质采样：品相与周报都按 7 天均值
     var babies = [];
-    var crowded = s.creatures.length >= 28; // 密度上限，避免快进时爆缸
+    /* 密度上限只数活体：水草不占名额（与采购时的「活体上限」口径一致）。 */
+    var liveCount = 0;
+    s.creatures.forEach(function (c) { if (c.kind !== 'plant') liveCount++; });
+    var mode = breedModeOf(s);
+    s.breedFree = mode === 'free';        // 派发字段：老主页/老测试还在读它
+    var season = D.season(s.day);
     var byGroup = {};
     s.creatures.forEach(function (c) {
       var gsp = D.get(c.specId);
       var key = gsp && gsp.breedGroup ? gsp.breedGroup : c.specId;
       byGroup[key] = (byGroup[key] || 0) + 1;
     });
-    var wq = waterQuality(s) / 100;
-    s.creatures.forEach(function (c) {
-      var sp = D.get(c.specId);
-      if (!sp || !sp.breed || sp.breed.mode === 'none') return;
-      if (crowded) return;
-      if (c.breedCd > 0 || c.health < 0.7 || c.hunger < 0.55 || wq < 0.55) return;
-      if (c.ageDays < (sp.breed.minAge || 30)) return;
-      if (stageRatio(c, sp) < 0.82) return;
-      var gkey = sp.breedGroup || c.specId;
-      var pair = sp.breed.mode === 'self' ? byGroup[gkey] >= 1 : byGroup[gkey] >= 2;
-      if (!pair) return;
-      /* 留 15% 余量：一次可能有好几条同时繁殖，卡在 100% 会冲过负载上限，
-       * 接着就是爆氨氮 → 集体生病 → 大批死亡，形成过山车。 */
-      if (s.loadNow + babies.length * 0.35 + 0.6 > s.capacityNow * 0.85) return;
-      if (Math.random() > sp.breed.chance) return;
-      var count = Math.min(sp.breed.max || 1, 48 - s.creatures.length - babies.length);
-      if (count <= 0) return;
-      for (var i = 0; i < count; i++) {
-        var baby = makeCreature(s, c.specId, {
-          x: clamp(c.x + rnd(-0.08, 0.08), 0.05, 0.95),
-          ageDays: 0, sizeCm: sp.size[0] * rnd(0.7, 0.95), hunger: 0.7, health: 0.9
-        });
-        babies.push(baby);
-      }
-      c.breedCd = sp.breed.cooldown || 15;
-      c.hunger *= 0.72;
-      s.stats.births += count;
-      pushEvent(s, sp.name + (sp.breed.mode === 'livebearer' ? ' 生下了 ' : ' 繁殖出 ') + count + ' 只小家伙。', 'good');
-    });
+    var ctx = {
+      mode: mode, byGroup: byGroup, live: liveCount,
+      wq: waterQuality(s) / 100, seasonF: BREED_SEASON[season.id] || 1, ignoreChance: false
+    };
+
+    /* 繁殖：四种模式共用 breedGate（锁定模式直接返回 false）。
+     * 与旧版的差别：不再用 if(freeBreed) 把条件分支写两遍，模式只影响闸门，
+     * 结算流程（择偶 → 遗传 → 计数 → 冷却）只有一条路。 */
+    if (mode !== 'off') {
+      s.creatures.forEach(function (c) {
+        var sp = D.get(c.specId);
+        if (!sp || sp.kind === 'plant') return;
+        if (!breedGate(s, c, ctx).ok) return;
+        var b = sp.breed || {};
+        var partner = bestPartner(s, c, sp, mode);
+        var specId = inheritSpec(c, partner, sp, mode);
+        var bsp = D.get(specId) || sp;
+        var qSelf = qualityOf(s, c);
+        var qPair = Math.round((qSelf + (partner ? qualityOf(s, partner) : qSelf)) / 2);
+        /* 选育的后代底分上浮，形成"一代更比一代强"的养成感；自然繁殖只继承平均分 */
+        var babyPed = mode === 'select' ? clamp(Math.max(qPair, c.pedigree || 50) + 8, 0, 100) : qPair;
+        var gen = Math.max(c.gen || 1, partner ? (partner.gen || 1) : 1) + 1;
+        var count = Math.min((b && b.max) || (mode === 'free' ? 2 : 1), LIVE_HARD_CAP - liveCount - babies.length);
+        if (count <= 0) return;
+        for (var i = 0; i < count; i++) {
+          babies.push(makeCreature(s, specId, {
+            x: clamp(c.x + rnd(-0.08, 0.08), 0.05, 0.95),
+            ageDays: 0, sizeCm: bsp.size[0] * rnd(0.7, 0.95), hunger: 0.7, health: 0.9,
+            gen: gen, pedigree: babyPed, parents: partner ? [c.id, partner.id] : [c.id]
+          }));
+        }
+        c.breedCd = (b && b.cooldown) || 20;   // 产后冷却取品种设定；无设定的按 20 天
+        c.hunger *= 0.72;
+        s.stats.births += count;
+        var tag = mode === 'select' ? '（选育）' : mode === 'free' ? '（自由繁殖）' : '';
+        pushEvent(s, tag + D.displayName(c) + (b.mode === 'livebearer' ? ' 生下了 ' : ' 繁殖出 ') +
+          count + ' 只小家伙' + (gen > 1 ? '（第 ' + gen + ' 代）' : '') + '。', 'good');
+      });
+    }
     if (babies.length) {
       s.creatures = s.creatures.concat(babies);
       s.dex = s.dex || {};
       babies.forEach(function (b) { s.dex[b.specId] = 1; });   // 繁殖的后代也收录进图鉴
     }
+    /* 爆缸预警：42 只以后每天提一次，别等氨氮冲上来才让玩家发现 */
+    if (liveCount + babies.length >= 42 && s._capWarnDay !== s.day) {
+      s._capWarnDay = s.day;
+      pushEvent(s, '缸里已经 ' + (liveCount + babies.length) + ' 位活体了，再不控制就要爆氨氮。可以卖几条、或把繁殖改成「锁定」。', 'warn');
+    }
+
+    /* 周报：以 7 天为一个周期，结算时写一条日志（主页有卡片，见 weekStats） */
+    var wb = s.weekBase;
+    if (!wb) {
+      s.weekBase = { day: s.day, births: s.stats.births || 0, deaths: s.stats.deaths || 0,
+        sold: s.stats.sold || 0, coins: Math.round(s.coins), wqSum: Math.round(waterQuality(s)), wqN: 1 };
+    } else {
+      wb.wqSum += Math.round(waterQuality(s)); wb.wqN++;
+      if (s.day - wb.day >= 7) {
+        s.weekReport = {
+          startDay: wb.day, endDay: s.day,
+          births: (s.stats.births || 0) - wb.births,
+          deaths: (s.stats.deaths || 0) - wb.deaths,
+          sold: (s.stats.sold || 0) - wb.sold,
+          coins: Math.round(s.coins - wb.coins),
+          water: Math.round(wb.wqSum / Math.max(1, wb.wqN))
+        };
+        s.weekBase = { day: s.day, births: s.stats.births || 0, deaths: s.stats.deaths || 0,
+          sold: s.stats.sold || 0, coins: Math.round(s.coins), wqSum: Math.round(waterQuality(s)), wqN: 1 };
+        var r = s.weekReport;
+        pushEvent(s, '这周小结：新生 ' + r.births + ' · 死亡 ' + r.deaths + ' · 转出 ' + r.sold +
+          ' · 水质均值 ' + r.water + ' · ' + (r.coins >= 0 ? '攒下 ' : '花掉 ') + Math.abs(r.coins) + ' 币。', 'info');
+      }
+    }
 
     // 状态提醒（按天限流）
     if (s.ammonia > 30 && s.day % 2 === 0) pushEvent(s, '氨氮偏高，鱼有点喘：换水或检查过滤器。', 'warn');
     if (s.oxygen < 35 && s.day % 2 === 1) pushEvent(s, '溶氧很低，有鱼开始浮头了。开气泵或关灯降温。', 'warn');
-    if (s.algae > 62 && s.day % 3 === 0) pushEvent(s, '缸壁绿了一片：光照太强或硝酸盐太多。', 'warn');
     s.creatures.forEach(function (c) {
       var sp = D.get(c.specId);
       if (sp && sp.kind === 'plant' && c.h >= sp.maxH * 0.99 && !c._topNoted) {
@@ -1304,13 +1792,33 @@
   /* 数值兜底：任何异常都不要让 NaN 扩散到整个生态 */
   function finite(v, fallback) { return typeof v === 'number' && isFinite(v) ? v : fallback; }
   function sanitize(s) {
+    /* 繁殖模式：未知值一律回落自然；老档只有布尔 breedFree 时由 breedModeOf 兜住 */
+    s.breedMode = breedModeOf(s);
+    s.breedFree = s.breedMode === 'free';
+    s.eco = clamp(finite(s.eco, 0), 0, 1e9);
+    /* 每帧都会走 sanitize：这里只做"缺了才补"，不要每帧 filter/slice 造垃圾 */
+    if (!Array.isArray(s.waterHist)) s.waterHist = [];
+    else if (s.waterHist.length > 7) s.waterHist = s.waterHist.slice(-7);
+    if (!s.waterHist.length) s.waterHist = [Math.round(waterQuality(s) * 10) / 10];
+    s.waterAvg = Math.round(waterAvg(s) * 1000) / 1000;
+    if (!s.weekBase) {
+      s.weekBase = { day: s.day, births: s.stats ? (s.stats.births || 0) : 0,
+        deaths: s.stats ? (s.stats.deaths || 0) : 0, sold: s.stats ? (s.stats.sold || 0) : 0,
+        coins: Math.round(s.coins || 0), wqSum: Math.round(waterQuality(s)), wqN: 1 };
+    }
+    s.creatures.forEach(function (c) {
+      if (!c.temper) c.temper = pick(['bold', 'timid', 'calm']);
+      if (!c.gen) c.gen = 1;
+      c.pedigree = clamp(finite(c.pedigree, 50), 0, 100);
+    });
     s.ammonia = clamp(finite(s.ammonia, 5), 0, 100);
     s.nitrate = clamp(finite(s.nitrate, 10), 0, 100);
     s.oxygen = clamp(finite(s.oxygen, 82), 0, 100);
-    s.algae = clamp(finite(s.algae, 6), 0, 100);
     s.suspended = clamp(finite(s.suspended, 0), 0, 100);
     s.temp = clamp(finite(s.temp, 24), 12, 34);
-    s.coins = clamp(finite(s.coins, 200), 0, 99999);
+    /* 加热棒设定值：坏档/旧版本可能存着 12 或 34，先夹回 setTargetTemp 的合法区间 */
+    s.targetTemp = clamp(finite(s.targetTemp, 25), 20, 30);
+    s.coins = Math.max(0, finite(s.coins, 200));
     s.lightNow = clamp(finite(s.lightNow, 0.5), 0, 1);
     s.loadNow = finite(s.loadNow, 0); s.capacityNow = finite(s.capacityNow, 15);
     /* 一次性迁移到 90cm 默认缸：旧存档大多显式存着 medium（旧默认值），光改 create()
@@ -1374,7 +1882,7 @@
     rk.size = clamp(finite(rk.size, 1), .6, 1.6);
     rk.count = clamp(Math.round(finite(rk.count, 4)), 2, 7);
     s.auto = s.auto || {};
-    ['feed', 'water', 'scrub', 'light', 'air', 'treat'].forEach(function (k) {
+    ['feed', 'water', 'light', 'air', 'treat', 'sell', 'trim', 'temp'].forEach(function (k) {
       s.auto[k] = s.auto[k] || {};
       s.auto[k].on = !!s.auto[k].on;
       if (k === 'feed') {
@@ -1392,13 +1900,16 @@
         if ([3, 5, 7].indexOf(s.auto[k].everyDays) < 0) s.auto[k].everyDays = 5;
         s.auto[k].acc = finite(s.auto[k].acc, 0);
       }
-      if (k === 'scrub' || k === 'treat') s.auto[k].acc = finite(s.auto[k].acc, 0);
+      if (k === 'treat' || k === 'trim' || k === 'temp') s.auto[k].acc = finite(s.auto[k].acc, 0);
     });
     /* 一次性迁移（带版本号，逐步升级）：
      * v1 —— 老存档里四项自动化默认是关的，首次载入时打开一次；
      * v2 —— 默认饲料改成「浮性 + 沉底」混投：只喂薄片时中下层鱼够不着，
-     *       饲料沉底腐烂，是默认缸水质恶化的主要原因。 */
-    if (s.autoV !== 2) {
+     *       饲料沉底腐烂，是默认缸水质恶化的主要原因。
+     * 守卫必须写成「小于 2」：早先写的是 `autoV !== 2`，3 也满足，
+     * 于是每一帧都重跑一遍迁移，把管家七项全部重新打开——玩家在主页关掉的
+     * 自动化 0.35 秒后自己弹回来，水草灯的日照自动化也永远关不掉。 */
+    if ((s.autoV || 0) < 2) {
       if (s.autoV !== 1) {
         ['feed', 'water', 'air', 'treat'].forEach(function (k) { s.auto[k].on = true; });
       }
@@ -1406,11 +1917,50 @@
       if (fd && fd.length === 1 && fd[0] === 'flake') fd.push('sinking');
       s.autoV = 2;
     }
+    /* autoV 3：管家全家桶默认开启（含日照灯/自动卖鱼）——存量存档一次性升到全开 */
+    if ((s.autoV || 0) < 3) {
+      s.auto = s.auto || {};
+      ['feed', 'water', 'light', 'air', 'treat', 'sell'].forEach(function (k) {
+        s.auto[k] = s.auto[k] || {};
+        s.auto[k].on = true;
+      });
+      if (s.auto.feed && !s.auto.feed.foodIds) s.auto.feed.foodIds = ['flake', 'sinking'];
+      s.autoV = 3;
+    }
+    /* autoV 4：日照自动开关灯恢复默认开启。
+     * 0.1.2 及更早版本有个当时未修复的 bug：手动开关灯会被自动化当 tick 改回去
+     * （水草灯「点了没反应」），不少玩家为绕开它把日照自动化整个关掉——从此灯
+     * 只能手动开关，重装/新机器上就表现为「水草灯永远不自动亮」。存量档一次性
+     * 恢复出厂默认，日志里说明一句。 */
+    if ((s.autoV || 0) < 4) {
+      if (s.auto.light && !s.auto.light.on) {
+        s.auto.light.on = true;
+        pushEvent(s, '已恢复「日照自动开关灯」：旧版本水草灯开关异常时期被关闭的自动化，现恢复默认（白天 6:00–19:00 自动开灯）。', 'auto');
+      }
+      s.autoV = 4;
+    }
+    /* autoV 5：管家新增「自动修剪成熟水草」，存量档无条件默认开启（一次性）。
+     * 注意上面的 sanitize 清单会先给 trim 建出 {on:false}，这里必须显式置 true，
+     * 否则老档永远停在关——「无法启用」的另一半根因。 */
+    if ((s.autoV || 0) < 5) {
+      s.auto.trim = s.auto.trim || { on: true, acc: 0 };
+      s.auto.trim.on = true;
+      s.autoV = 5;
+    }
+    /* autoV 6：管家新增「恒温」。存量档里的高温鱼（七彩/荷兰凤凰）很可能正卡在
+     * 出厂 25℃ 上慢性掉血，一次性默认开启，并在日志里说一句，避免"鱼莫名其妙死了" */
+    if ((s.autoV || 0) < 6) {
+      s.auto.temp = s.auto.temp || { on: true, acc: 0 };
+      s.auto.temp.on = true;
+      s.autoV = 6;
+      pushEvent(s, '管家新增「恒温」：按缸里最难伺候的品种自动校准加热棒，已默认开启。', 'auto');
+    }
     s.stats = s.stats || {};
     s.creatures.forEach(function (c) {
       var sp = D.get(c.specId) || { size: [1, 2, 3] };
       c.sizeCm = clamp(finite(c.sizeCm, sp.size ? sp.size[0] : 1), 0.1, 60);
       c.h = clamp(finite(c.h, 0.08), 0.01, 1);
+      c.spread = (sp && sp.spread) ? clamp(finite(c.spread, 0), 0, 1) : 0;
       c.health = clamp(finite(c.health, 0.9), 0, 1);
       c.hunger = clamp(finite(c.hunger, 0.6), 0, 1);
       c.x = clamp(finite(c.x, 0.5), 0.03, 0.97);
@@ -1429,13 +1979,18 @@
   function update(s, dtReal) {
     if (s.paused) return;
     dtReal = clamp(dtReal, 0, 0.5);
-    var mins = dtReal * MIN_PER_SEC * s.speed;
+    /* speed 是「现实倍速」：1× = 1 现实秒走 1 游戏秒。内部时间以「游戏分钟」
+     * 记账，所以要先换算成分钟再乘倍率——少除这个 60，1× 会变成 60 倍速，
+     * 「现实 24 分钟过 1 天」的假象就是这么来的。 */
+    var mins = dtReal * s.speed / 60;
     var days = mins / 1440;
     s.minutes += mins;
     var newDays = 0;
     while (s.minutes >= 1440) { s.minutes -= 1440; s.day++; newDays++; }
     // 可见运动统一用一个随快进倍率放大的动画时钟，避免「饲料瞬间沉底、鱼还在慢慢游」
-    var animDt = clamp(dtReal, 0, 0.06) * (1 + Math.min(s.speed - 1, 15) * 0.28);
+    /* 动画时钟恒为现实时间：时间流速只加速生态/生长结算，鱼虾游动、饲料下沉等
+     * 可见动画保持原速（倍速只让日子过得快，不 let万物快进）。 */
+    var animDt = clamp(dtReal, 0, 0.06);
     updateEnvironment(s, mins, days);
     updateFoods(s, mins, animDt);
     updateCreatures(s, mins, days, animDt);
@@ -1446,12 +2001,15 @@
     var healthy = 0;
     s.creatures.forEach(function (c) { if (c.health > 0.6) healthy++; });
     var gain = (0.07 + healthy * 0.032 + waterQuality(s) * 0.0022) * (mins / 60);
-    s.coins = clamp(s.coins + finite(gain, 0), 0, 99999);
+    /* 不设上限：老版本 clamp 到 99999，挂机久一点就顶格，玩家会以为收益停了。 */
+    s.coins = Math.max(0, s.coins + finite(gain, 0));
   }
 
   function fastForward(s, realSeconds) {
-    var total = clamp(realSeconds, 0, 1800);
-    var step = 0.25;
+    /* 上限放到 12 小时：1× 下离线追赶最多要补 2880 游戏分钟（= 2880 现实秒），
+     * 旧的 1800 秒上限会在低倍速时把「两整天」截成 1.25 天。 */
+    var total = clamp(realSeconds, 0, 43200);
+    var step = 0.5;               // update 内部也把 dt 截到 0.5，再细没有意义
     while (total > 0) {
       var d = Math.min(step, total);
       update(s, d);
@@ -1470,10 +2028,10 @@
     s.creatures.forEach(function (c) { if (c.kind !== 'plant') { avg += c.health; cnt++; } });
     return {
       water: Math.round(wq), ammonia: Math.round(s.ammonia), nitrate: Math.round(s.nitrate),
-      oxygen: Math.round(s.oxygen), temp: s.temp, algae: Math.round(s.algae),
+      oxygen: Math.round(s.oxygen), temp: s.temp,
       load: load, capacity: capacity, light: currentLight(s),
       hour: hour, isDay: hour >= 6 && hour <= 19, time: fmtTime(s.minutes), day: s.day,
-      clarity: Math.round(clamp(100 - s.suspended * 0.8 - s.algae * 0.35, 12, 100)),
+      clarity: Math.round(clamp(100 - s.suspended * 0.8, 12, 100)),
       plantMass: mass, health: cnt ? avg / cnt : 1, count: s.creatures.length,
       season: D.season(s.day), tank: D.tank(s), substrate: D.substrate(s.substrate),
       viewMode: s.viewMode, lightOn: s.lightOn, lightLevel: s.lightLevel,
@@ -1499,21 +2057,68 @@
       if (wasV1) s.coins = Math.max(finite(s.coins, 10000), 10000); // 旧存档迁移到新经济起点
       s.pointer = { x: 0.5, y: 0.5, active: false };
       s.paused = false;
-      s.speed = 1; // 重开页面从 1× 开始，避免一打开就全速快进占用 CPU
-      s.foods = s.foods || []; s.events = s.events || [];
+      /* 倍速随存档保留（用户自选的现实倍速跨重启不丢）；新建档默认 100× */
+      s.foods = s.foods || [];
+      s.events = Array.isArray(s.events) ? s.events : [];
+      /* 旧版 speed 的语义是「游戏分钟/现实秒」：1× 其实是 60 倍速。
+       * 一次性 ×60 折算成真正的现实倍速，老档的生态节奏保持不变
+       * （旧 1×=24 分钟/天 → 新 60×，仍然是 24 分钟/天）。 */
+      if (s.speedMig !== 2) {
+        s.speed = clamp(Math.round(finite(s.speed, 100) * 60), 1, 6000);
+        s.speedMig = 2;
+      }
+      /* 兜底：坏档里的 0 / NaN / 超界倍速都夹回合法范围，否则时间会停住 */
+      s.speed = clamp(Math.round(finite(s.speed, 100)), 1, 6000);
+      /* 日志序号补齐：老存档没有 n，按「旧→新」补成 1..N，最新的 n 最大。
+       * 主页同步只带最近 500 条，靠 n 判断哪些是这次新出现的。 */
+      if (s.events.length > EVENT_CAP) s.events.length = EVENT_CAP;
+      var maxEvN = 0;
+      s.events.forEach(function (e) { if (typeof e.n === 'number' && isFinite(e.n) && e.n > maxEvN) maxEvN = e.n; });
+      if (!maxEvN) {
+        s.events.forEach(function (e, i) { e.n = s.events.length - i; });
+        maxEvN = s.events.length;
+      }
+      s.evSeq = maxEvN;
       s.equipment = s.equipment || { filter: true, light: true };
       s.stats = s.stats || { fed: 0, births: 0, deaths: 0, changes: 0, trims: 0 };
+      var retiredGone = {}, unknownGone = 0;
       s.creatures = s.creatures.filter(function (c) {
         var sp = c && D.get(c.specId);
+        if (!sp && c) {
+          if (RETIRED[c.specId]) retiredGone[RETIRED[c.specId]] = (retiredGone[RETIRED[c.specId]] || 0) + 1;
+          else unknownGone++;
+        }
         return sp && (sp.kind === 'fish' || sp.kind === 'plant' || sp.kind === 'invert');
       });
+      /* 品种下架后，老存档里那几只不会报错，但有必要让玩家知道自己少了什么。 */
+      var retiredText = Object.keys(retiredGone).map(function (nm) {
+        return retiredGone[nm] + ' 只' + nm;
+      }).join('、');
+      if (retiredText) {
+        pushEvent(s, retiredText + ' 已下架，已从缸里移出', 'warn');
+      }
+      /* 不认识的 id 以前是"静悄悄消失"，玩家只会发现缸里少了东西 */
+      if (unknownGone > 0) {
+        pushEvent(s, '有 ' + unknownGone + ' 位成员的品种资料缺失，已从缸里移出（多半是版本更新后下架的品种）。', 'warn');
+      }
       s.creatures.forEach(function (c) {
         c.target = null; c.chase = 0; c.behavior = c.behavior || '';
         c.yellow = c.yellow || 0; c.variant = c.variant || Math.random();
       });
+      /* v0.1.14 → v0.1.15：自由繁殖勾选框升级成四档繁殖模式 */
+      if (s.breedMig !== 1) {
+        s.breedMode = s.breedFree ? 'free' : 'natural';
+        s.breedMig = 1;
+      }
       sanitize(s);
       // 一次性迁移：默认改为隐藏缸体的平面视角；此后用户在设置里选的视角会被保留
       if (s.vmMig !== 2) { s.viewMode = 'flat'; s.vmMig = 2; }
+      /* 重启/重装后清掉上一会话的日照灯光状态：手动开/关与「上次想要的值」
+       * 不再跨会话保留，第一次 tick 就按当前时刻对齐（白天自动亮，夜里自动熄）。
+       * 否则退出时灯是灭的，重装后用户看到的第一个画面就是灯不亮，
+       * 像是「水草灯不会自动启用」。 */
+      s._lightAutoWant = null;
+      s.lightManual = null;
       return s;
     } catch (e) { return null; }
   }
@@ -1521,17 +2126,21 @@
   window.AW_SIM = {
     SAVE_KEY: SAVE_KEY, create: create, update: update, fastForward: fastForward,
     addCreature: addCreature, buyGear: buyGear, toggle: toggle, feed: feed,
+    carpetPlan: carpetPlan, carpetPrice: carpetPrice,
     addDecor: addDecor, setDecorPos: setDecorPos, decorList: decorList, decorMax: DECOR_MAX,
-    waterChange: waterChange, scrub: scrub, trimPlant: trimPlant, sellCreature: sellCreature,
+    waterChange: waterChange, trimPlant: trimPlant, sellCreature: sellCreature,
     appraise: appraise, rename: rename, treatTank: treatTank,
+    setBreedMode: setBreedMode, breedStatus: breedStatus, breedModes: BREED_MODES,
+    qualityOf: qualityOf, qualityTier: qualityTier,
+    releaseCreature: releaseCreature, weekStats: weekStats,
     setSpeed: setSpeed, setPaused: setPaused, setLightLevel: setLightLevel, setTargetTemp: setTargetTemp,
     setTankDims: setTankDims, setTankSize: setTankSize, setSubstrate: setSubstrate, setViewMode: setViewMode,
     setAqua: setAqua, setAuto: setAuto, setCreaturePos: setCreaturePos, setRockPos: setRockPos,
-    applyScape: applyScape, scapes: SCAPES,
+    applyScape: applyScape, scapes: SCAPES, tempPlan: tempPlan,
     getEnv: getEnv, currentLight: currentLight, find: find,
     weight: function (c) { var sp = c && D.get(c.specId); return sp ? D.weightOf(sp, c.sizeCm) : 0; },
     shapeOf: function (c) { var sp = c && D.get(c.specId); return sp ? D.shapeOf(sp) : ''; },
-    serialize: serialize, load: load, pushEvent: pushEvent, fmtTime: fmtTime,
+    serialize: serialize, load: load, pushEvent: pushEvent, fmtTime: fmtTime, setEventSink: setEventSink,
     stageOf: function (c) { return D.stageOf(c); }
   };
 })();

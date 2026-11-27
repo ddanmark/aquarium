@@ -20,7 +20,7 @@ FISH = ['neon', 'cardinal', 'goldfish', 'gold_black', 'koi', 'koi_sanke',
 # 参数化水草（gen_decor_glb.py 产出）
 PLANTS = ['moss', 'elodea', 'sword', 'duckweed', 'hairgrass']
 # 重着色螺（recolor_glb.py 产出）
-INVERTS = ['apple', 'mystery']
+INVERTS = ['mystery']
 
 MAP = {}
 for sid in FISH:

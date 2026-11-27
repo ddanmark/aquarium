@@ -31,12 +31,20 @@ VIEW_OF = {
     'hairgrass.glb': {'QR_AXIS': 'z'},
     'moss.glb': {'QR_AXIS': 'z'},
     'elodea.glb': {'QR_AXIS': 'z'},
+    'glosso.glb': {'QR_AXIS': 'z'},
+    # 螺/虾这三只 GLB 是 Z-up（node[0] 自带 +90° X 旋转），quick_render 只读网格
+    # 顶点、不认节点变换，必须显式 QR_AXIS=z 扶正；QR_YAW 与 species.js 的
+    # model.yaw 保持一致（神秘螺 0 / 斑马螺 0 / 黑壳虾 180°），缩略图才和缸里的
+    # 3D 朝向是同一个角度。早先按「俯视 → 侧视」手动补的角度会把模型转歪。
+    'mystery.glb': {'QR_AXIS': 'z', 'QR_YAW': '0'},
+    'snail.glb': {'QR_AXIS': 'z', 'QR_YAW': '0'},
+    'shrimp.glb': {'QR_AXIS': 'z', 'QR_YAW': '180'},
 }
 files = sorted(f for f in os.listdir(MODELS) if f.endswith('.glb'))
 for f in files:
     src = os.path.join(MODELS, f)
     dst = os.path.join(OUT, f + '.png')
-    env = {k: v for k, v in BASE_ENV.items() if k not in ('QR_AXIS', 'QR_VIEW', 'QR_CUT')}
+    env = {k: v for k, v in BASE_ENV.items() if k not in ('QR_AXIS', 'QR_VIEW', 'QR_CUT', 'QR_YAW')}
     env.update(VIEW_OF.get(f, {}))
     r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'quick_render.py'),
                         src, dst, W, H], env=env, capture_output=True, text=True)
@@ -98,3 +106,12 @@ if Image:
         im.save(dst_png)
         print('OK  %-30s %6.1f KB (look icon)' %
               (os.path.basename(dst_png), os.path.getsize(dst_png) / 1024))
+
+# ---- 全量色型/培育品种的派生染色图 ----
+# 上面 LOOK_ICONS 只是最早手写的两个斗鱼；其余共用基础 GLB 的色型（蓝草尾 / 金斑马 /
+# 大理石……）统一交给 mk_variant_thumbs.py 从 species.js 自动枚举并染色。
+_VARIANT_TOOL = os.path.join(ROOT, 'tools', 'mk_variant_thumbs.py')
+if os.path.exists(_VARIANT_TOOL):
+    r = subprocess.run([sys.executable, _VARIANT_TOOL, '--force'], capture_output=True, text=True)
+    tail = (r.stdout or r.stderr).strip().splitlines()
+    print(tail[-1] if tail else '变体缩略图：无输出')

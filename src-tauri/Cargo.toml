@@ -1,0 +1,30 @@
+[package]
+name = "chengyu-desktop"
+version = "0.1.22"
+description = "澄屿 · 3D 生态水族箱 桌面壳（WorkerW 壁纸）"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_System_Threading",
+  "Win32_System_Power",
+  "Win32_System_RemoteDesktop",
+  "Win32_Security",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

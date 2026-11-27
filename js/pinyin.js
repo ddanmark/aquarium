@@ -28,7 +28,13 @@
     '苹ping 草cao 莫mo 莲lian 萍ping 落luo 蓝lan 薄bo 藻zao 虎hu 虫chong 虾xia ' +
     '蚣gong 蛇she 蜈wu 螺luo 角jiao 谱pu 豹bao 过guo 迷mi 通tong 道dao 野ye ' +
     '金jin 铜tong 银yin 锤chui 锦jin 间jian 陶tao 雀que 青qing 静jing 音yin 颗ke ' +
-    '饲si 马ma 鱼yu 鲤li 鳍qi 黄huang 黑hei 鼠shu 龙long ' +
+    '饲si 马ma 鱼yu 鲤li 鳍qi 黄huang 黑hei 鼠shu 龙long 茉mo 莉li ' +
+    /* 第三批新增：红鼻剪刀 / 电光美人 / 荷兰凤凰 / 矮珍珠 */
+    '鼻bi 剪jian 刀dao 电dian 美mei 荷he 凤feng 凰huang 矮ai 兰lan ' +
+    /* 第四批新增：蓝曼龙 / 三角灯 / 黄金胡子异型 / 米奇鱼 / 红尾黑鲨 */
+    '曼man 胡hu 子zi 米mi 奇qi 鲨sha ' +
+    /* 第五批新增：接吻鱼 / 刚果灯 / 蛇仔鱼 / 玫瑰扯旗 / 红肚凤凰 */
+    '接jie 吻wen 刚gang 仔zai 玫mei 瑰gui 扯che 旗qi 肚du ' +
     /* 名称之外的高频标签 / 描述字，补齐常见搜索词 */
     '造zao 景jing 净jing 控kong 氧yang 增zeng 减jian 酸suan 硝xiao 氮dan 氨an ' +
     '强qiang 弱ruo 群qun 游you 上shang 中zhong 下xia 层ceng 快kuai 慢man 好hao ' +
@@ -38,7 +44,9 @@
     '食shi 喂wei 换huan 药yao 病bing 死si 繁fan 殖zhi 品pin 种zhong 价jia 币bi ' +
     '搜sou 索suo 名ming 称cheng 拼pin 英ying 文wen 中zhong 文wen ' +
     /* 色型 / 鳍型变体名 */
-    '蝶die 翼yi 帆fan 半ban 背bei 裙qun';
+    '蝶die 翼yi 帆fan 半ban 背bei 裙qun ' +
+    /* 第六批新增：高头金鱼 / 樱桃灯 / 蓝眼燕子 / 血鹦鹉 / 玻璃猫鱼 */
+    '头tou 桃tao 眼yan 燕yan 血xue 鹦ying 鹉wu 玻bo 璃li 瘤liu 须xu 脊ji 透tou';
 
   var MAP = {};
   RAW.split(/\s+/).forEach(function (tok) {

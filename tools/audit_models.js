@@ -4,13 +4,13 @@
  * 用法: node tools/audit_models.js [--verbose]
  *
  * 判定口径（写死在这里，避免每次凭感觉）：
- *   AI 写实   ：三角面 >= 30000 且贴图 >= 2 —— 混元那批原始 45000，小丑鱼 12 万、神仙鱼 9 万
- *   程序化精修：>= 10000 面，即 Blender 手写脚本产出的高密度模型（当前只有红礼服）
- *   程序化低模：其余，gen-fish-models.js 那种 786 面的参数化鱼、以及几百面的水草
+ *   AI 写实   ：贴图 >= 2 张且最大贴图 >= 1024 —— 以「贴图分辨率」为主判据
+ *   程序化精修：贴图 >= 2 张且最大贴图 >= 512
+ *   程序化低模：其余
  *
- * 为什么是 30000 而不是 40000：`trim_decor_base.py` 删掉 AI 摆件的砂质底座后，
- * 头发草 45000→34492、莫斯 45000→30888，用 40000 会把它们从写实档踹进精修档。
- * 而红礼服（Blender 程序化，21056 面）在 30000 下仍被挡在外面，两边都不会错。
+ * 为什么不再只看面数：浮萍重生成后被裁掉 70% 的根块，面数 18587 掉到 30000 以下，
+ * 但它明明是 AI 产物（1024 基础色 + 1024 法线）。面数是「精度」指标、不是「来源」指标，
+ * 两者混用会把裁剪过的 AI 模型误判成程序化件。面数仍然照常输出，供看精度用。
  */
 const fs = require('fs');
 const path = require('path');
@@ -22,8 +22,21 @@ global.location = { search: '', protocol: 'http:' };
 require(P('js', 'species.js'));
 const D = global.AW_DATA;
 
-const AI_MIN_TRIS = 30000;
-const FINE_MIN_TRIS = 10000;
+const AI_MIN_TEXEDGE = 1024;
+const FINE_MIN_TEXEDGE = 512;
+
+function imgDims(buf, mime) {
+  const fmt = (mime || '').replace('image/', '');
+  if (fmt === 'png' && buf.length > 24) return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+  if (fmt === 'jpeg') {
+    for (let i = 2; i < buf.length - 9; i++) {
+      if (buf[i] === 0xFF && (buf[i + 1] === 0xC0 || buf[i + 1] === 0xC1 || buf[i + 1] === 0xC2)) {
+        return [buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5)];
+      }
+    }
+  }
+  return [0, 0];
+}
 
 function glbInfo(rel) {
   const p = P('models', rel);
@@ -37,10 +50,20 @@ function glbInfo(rel) {
       if (pr.indices != null) tris += g.accessors[pr.indices].count / 3;
     }
   }
+  const off = 20 + jl;
+  const bin = d.slice(off + 8);
+  let maxTex = 0;
+  for (const im of (g.images || [])) {
+    if (im.bufferView == null) continue;
+    const bv = g.bufferViews[im.bufferView];
+    const st = bv.byteOffset || 0;
+    const dims = imgDims(bin.slice(st, st + bv.byteLength), im.mimeType);
+    maxTex = Math.max(maxTex, dims[0], dims[1]);
+  }
   const nv = g.meshes && g.meshes[0]
     ? g.accessors[g.meshes[0].primitives[0].attributes.POSITION].count : 0;
   return {
-    tris: Math.round(tris), verts: nv,
+    tris: Math.round(tris), verts: nv, maxTex: maxTex,
     tex: (g.images || []).length,
     ext: Object.keys((g.materials && g.materials[0] && g.materials[0].extensions) || {}),
     mb: d.length / 1048576
@@ -49,10 +72,10 @@ function glbInfo(rel) {
 
 function tierOf(info) {
   if (info.missing) return 'low';
-  /* 高面数 + 至少 PBR 基础色/法线两张贴图，才算「AI 写实」。
-   * 只堆面数不贴图的程序化件不该被算成写实。 */
-  if (info.tris >= AI_MIN_TRIS && info.tex >= 2) return 'ai';
-  if (info.tris >= FINE_MIN_TRIS) return 'fine';
+  /* 以贴图分辨率为「来源」判据：AI 文生 3D 固定出 1024/2048 的 PBR 双贴图，
+   * 程序化件要么只有一张基础色、要么分辨率停在 256。 */
+  if (info.tex >= 2 && info.maxTex >= AI_MIN_TEXEDGE) return 'ai';
+  if (info.tex >= 2 && info.maxTex >= FINE_MIN_TEXEDGE) return 'fine';
   return 'low';
 }
 

@@ -17,7 +17,11 @@
    * 调到 1.15~1.25 即可（所有缸等比放大，不会破坏缸与缸之间的比例关系）。 */
   var FISH_VIS = 1.0;
   var PXCM = 25.5 / 90 * FISH_VIS;
-  var t = 0, curState = null, ready = false, quality = 1, slowFrames = 0, frameTick = 0;
+  var t = 0, curState = null, ready = false, quality = 1, slowFrames = 0, frameTick = 0, qualityTier = 0;
+  var DPR_MAX = 1.8;   // 桌面壳壁纸模式下会被压到 1.0（见 setDprMax）
+  /* 「夜间不变暗」的光照地板：≈ 正午自然光（daylight 峰值约 0.5），
+   * 夜里关灯后画面仍像白天一样通透，而不是一片黑。 */
+  var NO_DIM_LIGHT = .55;
   var objs = {}, pickables = [], rockPickables = [], foodPool = [], bubbles = null, bubbleData = [];
   var __T0 = (window.performance && performance.now) ? performance.now() : 0;
   var __perf = window.__perf = { t0: __T0, marks: {} };
@@ -60,7 +64,7 @@
     if (Math.abs(t[0] - 255) < 6 && Math.abs(t[1] - 255) < 6 && Math.abs(t[2] - 255) < 6) return null;
     return t;
   }
-  var handlers = { feed: null, select: null, view: null, layout: null, layoutRock: null, modelsLoaded: null };
+  var handlers = { feed: null, select: null, view: null, layout: null, layoutRock: null, modelsLoaded: null, modelsSwapped: null };
   var cam = { az: 0, el: 0.03, zoom: 1, taz: 0, tel: 0.03, tzoom: 1, baseDist: 16 };
   var drag = { active: false, moved: false, x0: 0, y0: 0, x: 0, y: 0, place: null };
   var lights = {}, water = null, caustic = null, beams = [];
@@ -69,6 +73,22 @@
   var terrain = { prof: function () { return 0; }, top: function () { return BASE_Y + .012; } };
   var fishEnv = null, sharpZoom = false;   // 鱼体环境反射贴图 / 近景高清渲染标记
   var glbLoader = null, glbModels = {}, glbFilesDone = {};   // 外部 GLB 模型缓存
+
+  /* 低细节模型（models/lod/<同名>.glb，tools/make_lod.py 生成）：面数只有原版的 1/5 ~ 1/2，
+   * 鱼缸里这个尺寸看不出区别，顶点开销却小得多（实测每帧 GPU 时间少四成）。所以：
+   *   缸里的个体用低细节版；图鉴 / 商店的展示台要看近景，用原版（用到时才加载）。
+   * glbModels[file] 本身就是缸里用的那份；它是低细节版时带 lod: true，原版放在 .full 里。
+   * file:// 打开时没有低细节版（内嵌包只有原版），照旧全部用原版。 */
+  var wantFull = false;   // 展示台建模期间置真：buildFish / buildPlant / buildInvert 改取原版
+  var lodLoading = {};    // 正在补加载低细节版的文件
+  function hasLod(file) {
+    var l = window.AW_MODEL_LOD;
+    return !!(l && l.indexOf(file) >= 0);
+  }
+  function templateOf(file) {
+    var mc = glbModels[file];
+    return (wantFull && mc && mc.full) ? mc.full : mc;
+  }
   var thumbRig = null;   // 缩略图离屏渲染装置（可重复使用）
 
   /* 简易环境立方体贴图：上方亮、下方暗的渐变，让金属鳞片随转动泛出虹彩高光 */
@@ -807,8 +827,8 @@
   }
 
   /* ================= 鱼模型 ================= */
-  function buildFish(sp) {
-    if (sp.model && glbModels[sp.model.file]) return buildGlbFish(sp);
+  function buildFish(sp, vary) {
+    if (sp.model && templateOf(sp.model.file)) return buildGlbFish(sp, vary);
     var g = new T.Group(), lk = sp.look;
     var finL = D.finLenOf ? D.finLenOf(sp) : 1;   // 品种鳍长系数
     var bodyGeo = bodyGeometry(sp);
@@ -954,6 +974,7 @@
       tailGroup: tailGroup, fins: finsMesh, pectL: pectL, pectR: pectR, barbels: barbels,
       bodyMat: bodyMat, finMat: finMat, hp: hp
     };
+    if (vary) applyVaryToModel(g, vary);      // 程序化模型的材质本来就是每只一份
     return g;
   }
 
@@ -974,6 +995,17 @@
    * 于是「熊猫的黑白块」能变成「白鼠的红眼琥珀块」「花椒的褐色麻点」。 */
   function glbLookOf(sp) {
     if (!sp.look) return null;
+    /* 独立品种自带的「贴图纠色」：GLB 是外部下载件，贴图颜色改不动（改了要同步
+     * LOD 两份 + 缩略图），而黑壳虾那张 baseColor 明显偏黄绿褐，跟「黑壳」不符。
+     * model.tint 就是给这种「品种独立、但贴图不准」的情况开的后门：
+     * { c1: 亮部色, c2: 暗部色, w: 权重(0–1, 默认 0.55) }。 */
+    var mt = sp.model && sp.model.tint;
+    if (mt) {
+      var ta = hex01(mt.c1), tb = hex01(mt.c2 || mt.c1);
+      if (ta && tb) {
+        return { a: ta, b: tb, soft: true, w: Math.round((mt.w == null ? 0.55 : mt.w) * 100) / 100 };
+      }
+    }
     /* variantOf 是图鉴里合并掉的色型/鳍型变体；breedGroup 是商店里独立出售的
      * 培育品种（斗鱼·烈焰红 / 月光白等）。两者都可能是「共用基础品种 GLB、
      * 只靠 look 配色区分」。旧版只认 variantOf，breedGroup 品种完全不染色，
@@ -988,43 +1020,103 @@
     var a = hex01(sp.look.c1), b = hex01(sp.look.c2 || sp.look.c1);
     if (!a || !b) return null;
     if (sp.look.c1 === base.look.c1 && (sp.look.c2 || '') === (base.look.c2 || '')) return null;
-    /* breedGroup 共用的是写实 PBR 模型，用低权重只做色调偏移，保留鳞片纹理。
-     * variantOf 变体维持原来的 0.88 强重映射，行为不变、零回归。 */
-    return { a: a, b: b, soft: !sp.variantOf };
+    /* 染色权重不是定值，分三种情况：
+     * 1) variantOf（图鉴里合并的色型变体）：色差就是卖点，固定 0.92 强重映射；
+     * 2) breedGroup（商店独立卖的培育品种）：写实 PBR 贴图要保鳞片纹理，起步 0.45，
+     *    再按「与基础品种的 RGB 距离」提权。同色系微调（0.45）和换了个颜色
+     *    （黑摩尔 #3b3a3d 对着橙金鱼）必须区别对待，否则黑摩尔渲出来是只橙鱼；
+     * 3) 目标色本身就暗：0.9 也只能压到深棕，再补 0.05，否则「黑」永远出不来。 */
+    var lb = hex01(base.look.c1) || a;
+    var dr = a[0] - lb[0], dg = a[1] - lb[1], db = a[2] - lb[2];
+    var diff = Math.sqrt(dr * dr + dg * dg + db * db);
+    var wt = sp.variantOf ? 0.92
+      : 0.45 + Math.max(0, Math.min(1, (diff - 0.28) / 0.55)) * 0.45;
+    var lumT = .299 * a[0] + .587 * a[1] + .114 * a[2];
+    if (lumT < .26) wt = Math.min(.96, wt + .05);
+    return { a: a, b: b, soft: !sp.variantOf, w: Math.round(wt * 100) / 100 };
+  }
+
+  /* 把双色重映射塞进已有 shader。抽成独立函数是因为螺虾那条分支会重新挂一个
+   * onBeforeCompile（顶点摆动），必须能在里面再调一次，否则染色被覆盖掉。
+   * look.w 可以缺省（造景石头就是手搓的 look 对象），缺省按 0.88 —— 与改权重
+   * 之前的默认行为一致，别让石头因为 undefined.toFixed 抛错。 */
+  function injectLookShader(shader, look) {
+    var w = (look.w == null ? 0.88 : look.w);
+    shader.uniforms.tintA = { value: new T.Color(look.a[0], look.a[1], look.a[2]) };
+    shader.uniforms.tintB = { value: new T.Color(look.b[0], look.b[1], look.b[2]) };
+    /* 挂在最后一个 chunk 上直接改 gl_FragColor：
+     * 不依赖 map_fragment 之类中间变量，光照/贴图管线怎么改都不会失效。 */
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>',
+        '#include <common>\nuniform vec3 tintA;\nuniform vec3 tintB;')
+      .replace('#include <dithering_fragment>', [
+        '#include <dithering_fragment>',
+        '{',
+        '  float lumT = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));',
+        '  float maskT = smoothstep(0.10, 0.60, lumT);',
+        '  vec3 rcT = mix(tintB, tintA, maskT) * (0.70 + 0.55 * lumT);',
+        '  gl_FragColor.rgb = mix(gl_FragColor.rgb, rcT, ' + w.toFixed(2) + ');',
+        '}'
+      ].join('\n'));
   }
 
   function applyGlbLook(mat, look) {
     mat.color = new T.Color(1, 1, 1);           // 染色交给 shader，避免重复相乘
-    var ca = new T.Color(look.a[0], look.a[1], look.a[2]);
-    var cb = new T.Color(look.b[0], look.b[1], look.b[2]);
     /* 每种配色单独一份程序缓存键。
      * 实测共用程序时，第二个材质拿不到自己的 tint uniform（光照管线里 uniform
      * 是按 program 缓存的），会出现「只有第一个色型染上色」—— 宁可多编译几份。 */
-    var key = 'look:' + look.a.join('_') + '|' + look.b.join('_') + (look.soft ? '|soft' : '');
+    var key = 'look:' + look.a.join('_') + '|' + look.b.join('_') + '|w' + (look.w == null ? 0.88 : look.w);
     mat.customProgramCacheKey = function () { return key; };
-    mat.onBeforeCompile = function (shader) {
-      shader.uniforms.tintA = { value: ca };
-      shader.uniforms.tintB = { value: cb };
-      /* 挂在最后一个 chunk 上直接改 gl_FragColor：
-       * 不依赖 map_fragment 之类中间变量，光照/贴图管线怎么改都不会失效。 */
-      shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>',
-          '#include <common>\nuniform vec3 tintA;\nuniform vec3 tintB;')
-        .replace('#include <dithering_fragment>', [
-          '#include <dithering_fragment>',
-          '{',
-          '  float lumT = dot(gl_FragColor.rgb, vec3(0.299, 0.587, 0.114));',
-          '  float maskT = smoothstep(0.10, 0.60, lumT);',
-          '  vec3 rcT = mix(tintB, tintA, maskT) * (0.70 + 0.55 * lumT);',
-          '  gl_FragColor.rgb = mix(gl_FragColor.rgb, rcT, ' + (look.soft ? '0.45' : '0.88') + ');',
-          '}'
-        ].join('\n'));
-    };
+    mat.onBeforeCompile = function (shader) { injectLookShader(shader, look); };
     mat.needsUpdate = true;
   }
 
-  function buildGlbFish(sp) {
-    var mc = glbModels[sp.model.file];
+  /* ---------- 个体外观差异（品相 / 健康 / 年龄 → 长相） ----------
+   * 品相是「体型 45% + 健康 35% + 近 7 天水质 20%」，但模型是按品种复用的：
+   * 同种两条鱼在弹层里长得一模一样，玩家看着就觉得「品相是个假数字」。
+   * 这里给每个个体算一份极轻的外观偏差——色相/明度微调 + 尺寸系数 + 病弱褪色，
+   * 幅度刻意做小（±10%），是「同一窝鱼里挑出来的差别」，不是换了个品种。 */
+  function applyVaryMaterial(m, vary) {
+    if (!m) return;
+    if (m.color) m.color.multiply(new T.Color(vary.r, vary.g, vary.b));
+    var dull = vary.dull || 0;
+    if (dull > 0) {
+      if (m.color) m.color.multiplyScalar(1 - dull * 0.30);
+      if (typeof m.roughness === 'number') m.roughness = Math.min(1, m.roughness + dull * 0.22);
+      if (typeof m.metalness === 'number') m.metalness = Math.max(0, m.metalness - dull * 0.28);
+    }
+    if (vary.gloss && typeof m.envMapIntensity === 'number') m.envMapIntensity = m.envMapIntensity * vary.gloss;
+    m.needsUpdate = true;
+  }
+
+  /* 把 vary 施加到一个已建好的模型上。GLB 的材质是模板共享的，必须逐网格 clone 后再改，
+   * 否则整缸同种鱼会一起变色。 */
+  function applyVaryToModel(model, vary) {
+    if (!model || !vary) return;
+    model.traverse(function (o) {
+      if (!o.isMesh || !o.material) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      /* 不能在这里 clone：Material.clone 不复制 onBeforeCompile，色型变体的染色 shader
+       * 会被抹掉（黑仙瞬间变成银仙）。GLB 的材质在 buildGlbFish 里已经 clone 过。 */
+      mats.forEach(function (m) { applyVaryMaterial(m, vary); });
+    });
+  }
+
+  /* 紧凑编码：主页窗 → 壳层 → 主窗这条命令链只传字符串，把个体参数塞在 '|' 后面 */
+  function parseVary(str) {
+    if (!str) return null;
+    var p = String(str).split(',');
+    if (p.length < 5) return null;
+    var v = {
+      r: +p[0] || 1, g: +p[1] || 1, b: +p[2] || 1,
+      sizeK: +p[3] || 1, dull: +p[4] || 0, gloss: 1
+    };
+    if (p.length > 5) v.gloss = +p[5] || 1;
+    return v;
+  }
+
+  function buildGlbFish(sp, vary) {
+    var mc = templateOf(sp.model.file);
     var g = new T.Group();
     // 骨骼网格必须用 SkeletonUtils 深拷贝（每条鱼独立骨架），普通 clone 会共享骨架出鬼影
     var cloneFn = (T.SkeletonUtils && T.SkeletonUtils.clone) ? T.SkeletonUtils.clone : function (o) { return o.clone(true); };
@@ -1036,11 +1128,12 @@
     /* 色型共用同一份 GLB 网格，靠 shader 双色重映射区分（黑仙/金仙/银仙、白鼠/花椒、绿铜/白化）。
      * 材质必须 clone，否则会把所有实例一起染掉。 */
     var look = glbLookOf(sp);
-    if (look) {
+    if (look || vary) {
       inst.traverse(function (o) {
         if (o.isMesh && o.material) {
           o.material = o.material.clone();
-          applyGlbLook(o.material, look);
+          if (look) applyGlbLook(o.material, look);
+          if (vary) applyVaryMaterial(o.material, vary);
         }
       });
     }
@@ -1059,6 +1152,10 @@
       inst.traverse(function (o) {
         if (!o.isMesh || !o.material) return;
         var mat = o.material.clone();
+        /* clone 之后 customProgramCacheKey 会退回默认实现（onBeforeCompile.toString），
+         * 闭包里的配色不在源码里 → 不同配色会撞同一份 program、uniform 串味。
+         * 这里手动补上，行为与 applyGlbLook 一致。 */
+        if (look) mat.customProgramCacheKey = function () { return 'lookw:' + look.w + ':' + invertKind; };
         mat.onBeforeCompile = function (shader) {
           shader.uniforms.uTime = { value: 0 };
           shader.uniforms.uAmp = { value: invertKind === 'shrimp' ? 0.030 : 0.008 };
@@ -1073,6 +1170,8 @@
               'transformed.y += cos(wph * 0.9) * uAmp * 0.55 * legMask;'
             ].join('\n')
           );
+          /* 上面重新赋值了 onBeforeCompile，原来 applyGlbLook 挂的染色没了，重挂一次 */
+          if (look) injectLookShader(shader, look);
           waveShaders.push(shader);
         };
         mat.needsUpdate = true;
@@ -1093,6 +1192,15 @@
         if (!o.isBone || !o.name) return;
         if (o.name === 'fin_dorsal' || o.name === 'fin_anal') o.scale.y *= fk;
         else if (o.name === 'fin_caudal') o.scale.x *= fk;
+      });
+    }
+    /* finTrim：把背鳍压短（虎皮鱼那种短三角形背鳍）。走骨骼缩放而不是改几何 ——
+     * 早先试过在 GLB 里按 y 缩放鳍顶点，法线没跟着变，渲出来背鳍边缘一圈发绿的毛刺。 */
+    var finTrim = sp.finTrim || 1;
+    if (finTrim < 0.99) {
+      inst.traverse(function (o) {
+        if (!o.isBone || !o.name) return;
+        if (o.name === 'fin_dorsal') o.scale.y *= finTrim;
       });
     }
     var box = new T.Box3().setFromObject(inst), ctr = box.getCenter(new T.Vector3());
@@ -1132,7 +1240,6 @@
 
   function loadExternalModels() {
     if (!glbLoader) return;
-    var forceEmbed = location.search.indexOf('embed=1') >= 0;   // 测试内嵌路径用
     /* 串行队列：GLTF 解码/贴图是重活，并行会把主线程冻住好几秒（图鉴/页面卡顿），
      * 一个加载完歇 30ms 再下一个，页面全程保持响应 */
     var queue = [];
@@ -1193,56 +1300,123 @@
         return;
       }
       var sp = queue.shift();
-      var onLoaded = function (gltf) {
+      var file = sp.model.file;
+      /* 缸里用到的模型有低细节版就先加载低细节版（鱼缸马上要用），原版等展示台要看时再加载；
+       * 不在缸里的品种（只有图鉴 / 商店会展示）直接加载原版，日后买进缸时再补低细节版（见 ensureLod）。 */
+      var asLod = !!(inTankFile[file] && hasLod(file));
+      fetchGlb(file, asLod, function (gltf, gotLod) {
+        if (!gltf) { setTimeout(processNext, 30); return; }   // 取不到：留程序化模型，队列传下去
         /* 任何一个模型解析出错都不能让队列断掉：
          * 以前这里没有 try/catch，某个坏文件一抛异常，后面的模型就再也不加载，
          * modelsLoaded 也永远不触发（图标、图鉴都停在半成品状态）。 */
         try {
-          var root = gltf.scene;
-          var box = new T.Box3().setFromObject(root), size = box.getSize(new T.Vector3());
-          var len = Math.max(size.x, size.y, size.z, .001);
-          var anims = sanitizeClips(gltf.animations);   // 乱序轨道会导致 mixer.update 卡死，先消毒
-          glbModels[sp.model.file] = {
-            root: root, len: len, yaw: sp.model.yaw || 0, pitch: sp.model.pitch || 0,
-            animations: anims
-          };
+          var entry = prepareModel(gltf, sp);
+          if (gotLod) {
+            entry.lod = true;
+            entry.full = (glbModels[file] && !glbModels[file].lod) ? glbModels[file] : null;   // 原版已经加载过就留给展示台
+          }
+          glbModels[file] = entry;
           if (!__perf.marks.firstModel) __mark('firstModel');
-          // 已入缸的实例换装
-          Object.keys(objs).forEach(function (id) {
-            if (objs[id].sp && objs[id].sp.model && objs[id].sp.model.file === sp.model.file) swapCreatureModel(id);
-          });
+          swapFile(file);   // 已入缸的实例换装
         } catch (err) {
-          glbFilesDone[sp.model.file] = true;
+          glbFilesDone[file] = true;
           window.__modelErr = window.__modelErr || {};
-          window.__modelErr[sp.model.file] = (err && err.message ? err.message : String(err));
+          window.__modelErr[file] = (err && err.message ? err.message : String(err));
         }
         setTimeout(processNext, 30);
-      };
-      /* 三级加载：http(s) 走 models/ URL；file://（或 URL 失败、?embed=1）注入
-       * js/models/<名字>.js 再解码；都没有则回退程序化模型 */
-      var isFile = location.protocol === 'file:';
-      if (isFile || forceEmbed) {
-        ensureEmbedded(sp.model.file, function (ok) {
-          if (ok) loadEmbedded(sp.model.file, onLoaded);
-          else {
-            console.warn('模型 ' + sp.model.file + ' 缺少内嵌包：node tools/build-models.js');
-            setTimeout(processNext, 30);
-          }
-        });
-        return;
-      }
-      /* 同样带版本号：否则 http 下替换了 GLB，Chrome 仍拿缓存里的旧模型
-       * （实测表现为「模型明明改了，缸里还挂着旧砂盘」）。 */
-      var glbUrl = 'models/' + sp.model.file +
-        (window.AW_MODEL_VER ? '?v=' + window.AW_MODEL_VER : '');
-      glbLoader.load(glbUrl, function (gltf) { onLoaded(gltf); }, undefined, function () {
-        ensureEmbedded(sp.model.file, function (ok) {
-          if (ok) loadEmbedded(sp.model.file, onLoaded);
-          else setTimeout(processNext, 30);
-        });
       });
     }
     processNext();
+  }
+
+  /* 把加载好的 GLTF 整理成模板：量包围盒定归一化长度、消毒动画轨道、压前中段脊椎摆幅、贴图各向异性 */
+  function prepareModel(gltf, sp) {
+    var root = gltf.scene;
+    var box = new T.Box3().setFromObject(root), size = box.getSize(new T.Vector3());
+    var anims = sanitizeClips(gltf.animations);   // 乱序轨道会导致 mixer.update 卡死，先消毒
+    stiffenSpine(anims, sp.model.file);           // 深体高身鱼：压一压前中段脊椎摆幅
+    tuneFishTextures(root);                       // 各向异性过滤：细条纹在斜视时不再糊成锯齿
+    return {
+      root: root, len: Math.max(size.x, size.y, size.z, .001), yaw: sp.model.yaw || 0, pitch: sp.model.pitch || 0,
+      animations: anims
+    };
+  }
+
+  /* 给缸里的实例换上 file 这个模型的模板（加载完新模板后调用）。
+   * 换出来的新个体还没摆位（位置要等下一帧 syncCreatures 才写），所以必须通知主循环补画一帧 ——
+   * 静帧方案只在进入时画一次，不补的话屏幕上会一直是开局那一帧（那时模型还没加载，是程序化的占位鱼）。 */
+  function swapFile(file) {
+    Object.keys(objs).forEach(function (id) {
+      if (objs[id].sp && objs[id].sp.model && objs[id].sp.model.file === file) swapCreatureModel(id);
+    });
+    if (handlers.modelsSwapped) handlers.modelsSwapped(file);
+  }
+
+  /* 不在缸里的品种当初只加载了原版；现在有个体入缸，补一份低细节版再给缸里的实例换装 */
+  function ensureLod(file) {
+    if (!file || !hasLod(file) || !glbModels[file] || glbModels[file].lod || lodLoading[file]) return;
+    lodLoading[file] = true;
+    fetchGlb(file, true, function (gltf, gotLod) {
+      delete lodLoading[file];
+      if (!gltf || !gotLod || !glbModels[file] || glbModels[file].lod) return;
+      try {
+        var old = glbModels[file];
+        var entry = prepareModel(gltf, { model: { file: file, yaw: old.yaw, pitch: old.pitch } });
+        entry.lod = true;
+        entry.full = old;
+        glbModels[file] = entry;
+        swapFile(file);
+      } catch (err) { console.warn('低细节模型加载失败，缸里继续用原版:', file, err); }
+    });
+  }
+
+  /* 展示台要看这个模型的近景，缸里那份低细节版不够细：把原版加载进来（只加载一次），到货后逐个回调 */
+  function ensureFull(file, cb) {
+    var mc = glbModels[file];
+    if (!cb) cb = function () { };
+    if (!mc || !mc.lod || mc.full) { cb(); return; }
+    mc.fullWaiters = (mc.fullWaiters || []).concat([cb]);
+    if (mc.fullLoading) return;
+    mc.fullLoading = true;
+    fetchGlb(file, false, function (gltf) {
+      mc.fullLoading = false;
+      if (gltf) {
+        try { mc.full = prepareModel(gltf, { model: { file: file, yaw: mc.yaw, pitch: mc.pitch } }); }
+        catch (err) { console.warn('原版模型加载失败，展示台先用低细节版:', file, err); }
+      }
+      if (!mc.full) mc.fullFailed = true;      // 别反复重试：展示台就用低细节版
+      var list = mc.fullWaiters || [];
+      mc.fullWaiters = [];
+      list.forEach(function (fn) { fn(); });
+    });
+  }
+
+  /* 取一个 GLB 交给 cb(gltf, 是否低细节版)，取不到交 cb(null)。
+   * 三级加载：http(s) 直接请求 models/[lod/]<名字>；失败了（或 ?embed=1、file://）注入
+   * js/models/<名字>.js 再解码；都没有则回退程序化模型。 */
+  function fetchGlb(file, lod, cb) {
+    /* 主页窗只在弹层里用展示台，不走 attach() 那条初始化路径，
+     * glbLoader 可能还是 null——这里懒建一次，否则 load() 直接抛 */
+    if (!glbLoader && T.GLTFLoader) glbLoader = new T.GLTFLoader();
+    if (!glbLoader) { cb(null); return; }
+    function fromEmbedded() {
+      ensureEmbedded(file, function (ok) {
+        if (ok) loadEmbedded(file, function (gltf) { cb(gltf, false); }, function () { cb(null); });
+        else {
+          console.warn('模型 ' + file + ' 加载失败，也没有内嵌包：node tools/build-models.js');
+          cb(null);
+        }
+      });
+    }
+    if (location.protocol === 'file:' || location.search.indexOf('embed=1') >= 0) { fromEmbedded(); return; }
+    /* 带版本号：否则 http 下替换了 GLB，Chrome 仍拿缓存里的旧模型
+     * （实测表现为「模型明明改了，缸里还挂着旧砂盘」）。 */
+    var glbUrl = 'models/' + (lod ? 'lod/' : '') + file +
+      (window.AW_MODEL_VER ? '?v=' + window.AW_MODEL_VER : '');
+    glbLoader.load(glbUrl, function (gltf) { cb(gltf, lod); }, undefined, function () {
+      if (lod) fetchGlb(file, false, cb);     // 低细节版缺失（比如安装包没带上）：退回原版
+      else fromEmbedded();
+    });
   }
 
   /* 按需注入 js/models/<名字>.js —— file:// 下唯一可行的读取方式。
@@ -1327,16 +1501,75 @@
     return good;
   }
 
-  function loadEmbedded(file, onLoaded) {
+  /* ---------- 深体鱼脊椎刚度表 ----------
+   * rig_fish.py 把摆尾归一化成"尾尖横向位移 = 10.5% 体长"，但能量是按骨骼
+   * 逐节分配的：深体高身鱼（七彩神仙/神仙鱼/青铜鼠鱼）体高接近体长，前中段
+   * 每节 15~26° 的偏航会把侧扁身体的整个侧面横着剪切一下——画在侧面的竖条纹
+   * 因此随摆尾来回挪位，看着就是"条纹对不齐"。
+   * 这几种鱼本来就是低幅摆尾、靠背臀鳍推进，把前中段压软、尾巴保留原幅度，
+   * 既贴习性又能把条纹位移压掉约 2/3。数值按 9 节脊椎顺序，1 = 原幅度。 */
+  var SPINE_STIFF = {
+    'discus_rigged.glb':     [.15, .15, .20, .25, .30, .40, .60, .80, .95],
+    'angelfish_rigged.glb':  [.15, .15, .20, .25, .30, .40, .60, .80, .95],
+    'bronzecory_rigged.glb': [.20, .20, .25, .30, .40, .50, .70, .85, .95]
+  };
+  /* 四元数向单位元做 nlerp（等价于把转角按 k 缩小），不改摆动轴 */
+  function stiffenSpine(clips, file) {
+    var w = SPINE_STIFF[file];
+    if (!w || !clips || !clips.length) return;
+    clips.forEach(function (clip) {
+      (clip.tracks || []).forEach(function (tr) {
+        var m = /^spine_(\d+)\.quaternion$/.exec(tr.name || '');
+        if (!m) return;
+        var k = w[Number(m[1])];
+        if (k == null || k >= .999) return;
+        var v = tr.values;
+        for (var i = 0; i + 3 < v.length; i += 4) {
+          var qx = v[i], qy = v[i + 1], qz = v[i + 2], qw = v[i + 3];
+          var nx = qx * k, ny = qy * k, nz = qz * k, nw = qw * k + (1 - k);
+          var inv = 1 / Math.max(1e-6, Math.sqrt(nx * nx + ny * ny + nz * nz + nw * nw));
+          v[i] = nx * inv; v[i + 1] = ny * inv; v[i + 2] = nz * inv; v[i + 3] = nw * inv;
+        }
+      });
+    });
+  }
+
+  /* 1024 贴图贴在只有几十像素长的鱼身上，斜视时细条纹会闪成锯齿/断线。
+   * 把各向异性拉满（默认 1）能明显改善"游动时条纹糊成一片"的观感。 */
+  function tuneFishTextures(root) {
+    var maxAniso = 8;
+    try { if (renderer && renderer.capabilities) maxAniso = renderer.capabilities.getMaxAnisotropy() || 8; } catch (e) { }
+    maxAniso = Math.min(8, maxAniso);
+    root.traverse(function (o) {
+      if (!o.isMesh || !o.material) return;
+      var mats = Array.isArray(o.material) ? o.material : [o.material];
+      mats.forEach(function (m) {
+        ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap'].forEach(function (k) {
+          var t = m[k];
+          if (!t) return;
+          if (t.anisotropy !== maxAniso) { t.anisotropy = maxAniso; t.needsUpdate = true; }
+          if (t.generateMipmaps === false && t.minFilter === T.LinearFilter) {
+            t.generateMipmaps = true;
+            t.minFilter = T.LinearMipmapLinearFilter;
+            t.needsUpdate = true;
+          }
+        });
+      });
+    });
+  }
+
+  function loadEmbedded(file, onLoaded, onErr) {
     try {
       var b64 = window.AW_MODELS[file];
       var bin = atob(b64), bytes = new Uint8Array(bin.length);
       for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       glbLoader.parse(bytes.buffer, '', onLoaded, function () {
         console.warn('内嵌模型解析失败:', file);
+        if (onErr) onErr();
       });
     } catch (e) {
       console.warn('内嵌模型解码失败:', file, e);
+      if (onErr) onErr();
     }
   }
 
@@ -1367,7 +1600,7 @@
    * g.scale.y = r，幼株会把下沉量一起缩小，圆盘又露在砂面上。
    * baseCut 仍保留为可选参数（默认 0），供以后未裁剪的摆件临时使用。 */
   function buildGlbPlant(sp) {
-    var mc = glbModels[sp.model.file];
+    var mc = templateOf(sp.model.file);
     var g = new T.Group();
     var cloneFn = (T.SkeletonUtils && T.SkeletonUtils.clone) ? T.SkeletonUtils.clone : function (o) { return o.clone(true); };
     var inst = cloneFn(mc.root);
@@ -1403,11 +1636,21 @@
     var box = new T.Box3().setFromObject(fix);
     var size = box.getSize(new T.Vector3()), ctr = box.getCenter(new T.Vector3());
     var full = Math.max(.7, sp.maxH * TANK.h);
+    /* 贴地型水草（矮珍珠草毯 / 莫斯苔垫）：外置模型一律按包围盒高度归一化到 full，
+     * 而 full 有 .7 的下限，矮草就被拉成四五个厘米高的圆丘——凸起得很突兀。
+     * model.hMul 直接给成熟视觉高度打折，宽度按模型自身的扁平比例自然展开；
+     * 几何本身的压扁由 tools/flatten_plant.py 烘焙进 GLB（改 POSITION + 重算法线）。 */
+    var hMul = (sp.model && sp.model.hMul) || 1;
+    full *= hMul;
     /* 浮萍这类贴水面的极扁模型（高度只有 .01 量级）若按 Y 归一化会放大几十倍，
      * 整片变成巨盘；改用横向尺寸作参考轴。 */
     var flat = !!(sp.floating || sp.shape === 'float');
     var ref = flat ? Math.max(size.x, size.z) : size.y;
-    var k = full / Math.max(ref, .001);
+    /* 浮水草的 maxH 是「生长标量」，不是实际直径，但归一化把它当横向尺寸用，
+     * 结果单株浮萍会被放大到缸宽的四成（现实里一株只有几厘米）。
+     * model.sizeMul 给个视觉系数，把「生长尺度」和「物理尺寸」解耦。 */
+    var mul = (sp.model && sp.model.sizeMul) || 1;
+    var k = full / Math.max(ref, .001) * mul;
     var cut = flat ? 0 : Math.max(0, Math.min(.35, sp.model.baseCut || 0));
     var body = new T.Group();
     body.scale.setScalar(k);
@@ -1422,8 +1665,44 @@
     return g;
   }
 
+  /* 铺满缸底的草毯：同一个品种拼成 cols×rows 个瓦片，每片按格子尺寸横向拉伸，
+   * 保证成熟后无缝隙盖住缸底。整片只算一个个体——同步层的生长缩放作用于整组，
+   * 瓦片间距跟着一起长，草毯会像真的匍匐茎那样往四周铺开。
+   *
+   * 瓦片要大幅重叠（OV）：单丛矮珍珠是「中间密、四周散」的圆垫，只按格子尺寸
+   * 铺（旧版 1.06 倍）会在四角留出成片砂面，远看是一块块分开的绿饼。
+   * 按 (cols-1+OV) 反算格子宽度，让整片外轮廓仍然只占缸宽的 90%，
+   * 但每片都压住邻居的一半，看上去才是连成一片的草毯。 */
+  var CARPET_OV = 1.55;
+  function buildPlantCarpet(sp, cols, rows) {
+    if (!sp.model || !templateOf(sp.model.file)) return buildPlant(sp);   // 模型还没加载完：退回单丛
+    var g = new T.Group();
+    var uw = TANK.w * .90, ud = TANK.d * .78;
+    var cw = uw / Math.max(1, cols - 1 + CARPET_OV);
+    var cd = ud / Math.max(1, rows - 1 + CARPET_OV);
+    var tiles = [];
+    for (var r = 0; r < rows; r++) {
+      for (var col = 0; col < cols; col++) {
+        var sub = buildGlbPlant(sp);
+        var box = new T.Box3().setFromObject(sub);
+        var size = box.getSize(new T.Vector3());
+        var sx = cw * CARPET_OV / Math.max(size.x, .001);
+        var sz = cd * CARPET_OV / Math.max(size.z, .001);
+        var ox = -uw / 2 + cw * CARPET_OV / 2 + cw * col;
+        var oz = -ud / 2 + cd * CARPET_OV / 2 + cd * r;
+        sub.scale.x *= sx;
+        sub.scale.z *= sz;
+        sub.position.set(ox, 0, oz);
+        g.add(sub);
+        tiles.push({ obj: sub, ox: ox });
+      }
+    }
+    g.userData = { sp: sp, isModel: true, full: Math.max(.7, sp.maxH * TANK.h), carpetTiles: tiles };
+    return g;
+  }
+
   function buildPlant(sp) {
-    if (sp.model && glbModels[sp.model.file]) return buildGlbPlant(sp);
+    if (sp.model && templateOf(sp.model.file)) return buildGlbPlant(sp);
     var g = new T.Group();
     var full = Math.max(.7, sp.maxH * TANK.h);
     var mat = new T.MeshStandardMaterial({ vertexColors: true, map: leafTexture(), side: T.DoubleSide, roughness: .8, transparent: true, opacity: .96 });
@@ -1509,8 +1788,8 @@
     texCache[key] = tex; return tex;
   }
 
-  function buildInvert(sp) {
-    if (sp.model && glbModels[sp.model.file]) return buildGlbFish(sp);   // 虾/螺等外置模型走同一管线
+  function buildInvert(sp, vary) {
+    if (sp.model && templateOf(sp.model.file)) return buildGlbFish(sp, vary);   // 虾/螺等外置模型走同一管线
     var g = new T.Group(), lk = sp.look;
     var bodyMat = new T.MeshStandardMaterial({ color: 0xc9b79a, roughness: .75, transparent: true, opacity: .92 });
     if (lk.shell === 'shrimp') {
@@ -1563,6 +1842,7 @@
     }
     g.userData = g.userData || { sp: sp };
     g.userData.sp = sp; g.userData.antGroup = g.userData.antGroup || null;
+    if (vary) applyVaryToModel(g, vary);
     return g;
   }
 
@@ -1873,6 +2153,7 @@
     for (var q2 = 0; q2 < 90; q2++) bubbleData.push({ x: 0, y: -100, v: 0, p: 0 });
 
     scene.add(root);
+    applyTier();
     applyViewMode(s ? s.viewMode : '3d');
     if (s) {
       var rc = scene.getObjectByName('rocks'), wd = scene.getObjectByName('wood');
@@ -1911,13 +2192,36 @@
     resize();
   }
 
+  /* 桌面壳三级降级：1=关光柱 2=关气泡 3=再关焦散。
+   * 只关特效、不动内部分辨率：第 3 档原先还会把渲染分辨率压到 0.62×，且之后不再回升，
+   * 壁纸端只要遇到一次临时性的掉帧，鱼和水草就从此发糊。 */
+  function applyTier() {
+    for (var i = 0; i < beams.length; i++) if (beams[i]) beams[i].visible = qualityTier < 1;
+    if (bubbles) bubbles.visible = qualityTier < 2;
+    if (caustic) caustic.visible = qualityTier < 3;
+  }
+  function setDprMax(v) {
+    DPR_MAX = v;
+    if (renderer) {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, DPR_MAX) * quality * (sharpZoom ? 1.18 : 1));
+      renderer.setSize(W, H, false);
+    }
+  }
+  function setQuality(lv) {
+    qualityTier = Math.max(0, Math.min(3, lv | 0));
+    applyTier();
+  }
+
   /* ================= 个体同步 ================= */
   function depthOf(c) { return (hash(c.id || 'x') - .5) * 3.4; }
 
   function spawn(c) {
     var sp = D.get(c.specId);
     if (!sp) return;
-    var g = c.kind === 'fish' ? buildFish(sp) : c.kind === 'plant' ? buildPlant(sp) : buildInvert(sp);
+    if (sp.model) ensureLod(sp.model.file);   // 这个品种是后买进缸的：缸里要用低细节版
+    var g = c.kind === 'fish' ? buildFish(sp)
+      : c.kind === 'plant' ? (c.carpet ? buildPlantCarpet(sp, c.carpetCols || 3, c.carpetRows || 2) : buildPlant(sp))
+        : buildInvert(sp);
     g.userData.creatureId = c.id;
     scene.add(g);
     var shadow = null;
@@ -1994,9 +2298,20 @@
           var yCap = Math.min(1, availH / Math.max(.001, sp.maxH * TANK.h));
           /* 横竖一起随生长收：原来横向下限 0.55 太高，幼株会变成「横向铺开、竖向极矮」
            * 的扁片。改成接近等比 + 小下限，幼株小一號但不会趴。 */
-          var gx = Math.max(.30, r * 1.05);
+          /* 匍匐型（三角莫斯/矮珍珠）：横向随 spread 铺开到最大 ~2.6 倍 */
+          var gx = Math.max(.30, r * 1.05 * (1 + (c.spread || 0) * 1.6));
           var gy = Math.max(.26, r * yCap);
           g.scale.set(gx, gy, gx);
+          /* 草毯横跨整个缸底，砂面有坡度时边缘会悬空/陷进砂里：
+           * 逐片按世界 X 反推落点高度，再除掉整组的 Y 缩放。 */
+          var tiles = g.userData.carpetTiles;
+          if (tiles) {
+            var invY = 1 / Math.max(.001, gy);
+            var baseY = terrain.top(px);
+            for (var tk = 0; tk < tiles.length; tk++) {
+              tiles[tk].obj.position.y = (terrain.top(px + tiles[tk].ox * gx) - baseY) * invY;
+            }
+          }
         }
         g.rotation.z = Math.sin(t * .5 + rec.phase) * .05 * flowK;
         g.rotation.y = Math.sin(t * .3 + rec.phase) * .06;
@@ -2066,7 +2381,12 @@
         g.rotation.y = rec.dispYaw + Math.sin(t * .6 + rec.phase) * .012;
         g.rotation.z = clamp(-c.vy * 2.2, -.22, .22) * (c.dir >= 0 ? 1 : -1) +
           clamp(dYaw * .10, -.09, .09);                       // 掉头时轻微抬头
-        g.rotation.x = Math.sin(t * 1.4 + rec.phase) * .02 +
+        /* 垂直俯仰：上浮投喂/下潜时身体真的抬头/低头（原实现只有水平移动，
+         * 上下移动像「平移的木片」）。低通防抖 + 与侧倾压弯叠加。 */
+        var vyW = c.vy * TANK.h;
+        var pitch = clamp(vyW * 1.35, -.45, .45);
+        rec.pitchS = (rec.pitchS == null ? pitch : rec.pitchS + (pitch - rec.pitchS) * Math.min(1, dt * 3.2));
+        g.rotation.x = Math.sin(t * 1.4 + rec.phase) * .02 + rec.pitchS * (c.dir >= 0 ? -1 : 1) +
           clamp(-yawVel * .085, -.38, .38);                   // 依转向角速度侧倾压弯
         // 摆尾：节奏与幅度随行为状态变化（休息慢而小、急窜快而大），转弯时额外加力
         var ud = g.userData;
@@ -2083,12 +2403,14 @@
          *   2) 播放速率由 freq 反推，休息/急窜/转弯才跟着变；
          *   3) 幅度用 action 权重模拟，休息时弱、冲刺时满。 */
         if (ud.mixer) {
-          var animDt = s.paused ? 0 : dt * (1 + Math.min((s.speed || 1) - 1, 15) * 0.28);
+          var animDt = s.paused ? 0 : dt;   /* 动画恒为现实时间，不随时间流速加快 */
           if (!s.paused) {
             /* 参考资产 Swimming fish.glb 的尾拍周期是 0.33s（≈3Hz），
              * 我们片段 0.9s 只有 1.1Hz，所以这里乘 2.4 把它拉到真实鱼的速度。
              * 之前直接 1:1 播放，鱼看起来才那么"慢动作"。 */
             var tTarget = clamp(freq / Math.max(1e-3, ud.clipOmega) * 2.4, .45, 3.6);
+            /* 呼吸调制：±6% 的慢波让尾拍有「发力-滑行」的自然节奏，摆脱节拍器感 */
+            tTarget *= 1 + Math.sin(t * .9 + rec.phase * 1.3) * .06;
             ud.tScale += (tTarget - ud.tScale) * Math.min(1, dt * 5);
             var wTarget = clamp(amp / .125 * .92 + turnBoost * .10, .40, 1);
             ud.weight += (wTarget - ud.weight) * Math.min(1, dt * 4);
@@ -2099,9 +2421,20 @@
             var twRate = Math.abs(yawVel) / 1.9;          // 角速度贡献
             var twErr = Math.abs(dYaw) / 1.1;             // 大幅换向时兜底
             var tw = clamp(Math.max(twRate, twErr) * .96 + (st === 'dart' ? .30 : 0), 0, 1);
+            /* 巡游时的「呼吸微弯」：Turn 权重加一层缓慢正弦底噪（±0.05），
+             * 身体一直有轻微的 S 弯起伏——真鱼没有笔直游泳的时候。 */
+            tw = clamp(tw + Math.sin(t * 1.1 + rec.phase) * .05 + .04, 0, 1);
             ud.turnW += (tw - ud.turnW) * Math.min(1, dt * 6);
             if (ud.action) ud.action.setEffectiveWeight(ud.weight * (1 - ud.turnW));
             if (ud.actTurn) ud.actTurn.setEffectiveWeight(ud.weight * ud.turnW);
+            /* 相位锁定：Turn 片段时长与 Swim 不同，混合时相位错开是「僵硬换挡」
+             * 的最大来源。每帧把 Turn 的播放头按时长比例对齐 Swim 的播放头，
+             * 权重切换时动作天衣无缝。 */
+            if (ud.actTurn && ud.action) {
+              var swDur = ud.action.getClip().duration || 1;
+              var tnDur = ud.actTurn.getClip().duration || 1;
+              ud.actTurn.time = (ud.action.time * tnDur / swDur) % tnDur;
+            }
           }
           ud.mixer.update(animDt);
         }
@@ -2112,7 +2445,7 @@
           waveShader.uniforms.uWaveAmp.value = amp / Math.max(.6, c.sizeCm / Math.max(1, sp.size[1]));
           waveShader.uniforms.uWavePhase.value = rec.phase;
         }
-        if (ud.tailGroup) ud.tailGroup.rotation.y = Math.sin(t * freq + rec.phase - .55) *
+        if (ud.tailGroup) ud.tailGroup.rotation.y = Math.sin(t * freq * (1 + Math.sin(t * .7 + rec.phase) * .05) + rec.phase - .55) *
           (st === 'hover' ? .10 : .26) * (1 + turnBoost * .8);
         // 胸鳍划水：悬停/休息时左右交替划（真实鱼类的低耗姿态），巡游时双鳍同步、急窜收拢贴身
         var rowF = (st === 'hover' || st === 'rest') ? 6.8 + sp.speed * 1.6 : 3.4 + sp.speed * 1.2;
@@ -2188,6 +2521,7 @@
   }
 
   function syncBubbles(s, env, dt) {
+    if (bubbles && !bubbles.visible) return;   // 降级档隐藏气泡时跳过 CPU 模拟
     var pos = bubbles.geometry.attributes.position;
     var rate = (s.airOn ? .55 : .02) + env.plantMass * env.light * .018;
     for (var i = 0; i < bubbleData.length; i++) {
@@ -2408,7 +2742,7 @@
     curState = s;      // 模型分批要用它判断「哪些在缸里」，不能等第一帧
     if (!T) { canvas.parentNode.setAttribute('data-error', 'Three.js 未加载'); return; }
     renderer = new T.WebGLRenderer({ canvas: canvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.8) * quality);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, DPR_MAX) * quality);
     renderer.outputEncoding = T.sRGBEncoding;
     renderer.toneMapping = T.ACESFilmicToneMapping;
     renderer.toneMappingExposure = .96;
@@ -2459,6 +2793,11 @@
     // 真实光照：夜间关灯几乎全黑，灯光档位直接决定亮度
     // env.light 可以超过 1（极强档），上限跟 sim 的 clamp 对齐
     var lv = clamp(env.light, 0, 1.85);
+    /* 「夜间不变暗」：壁纸端整晚保持看得见的亮度。
+     * 只把夜幕遮罩归零是不够的——夜里灯具按 6:00–19:00 自动关灯后，sun/ambient
+     * 都掉到近乎归零，场景本身已经黑透。这里给环境光抬一个"白天自然光"地板，
+     * 灯具开着时仍按实际光照走（取 max，不会压暗）。 */
+    if (s.deskNoDim && window.AW_DESKTOP && AW_DESKTOP.desk) lv = Math.max(lv, NO_DIM_LIGHT);
     lights.sun.intensity = .018 + lv * 1.52;
     lights.amb.intensity = .016 + lv * .50;
     lights.hemi.intensity = .012 + lv * .36;
@@ -2485,19 +2824,23 @@
     updateCamera();
     renderer.render(scene, camera);
 
-    // 低性能设备自动降低内部渲染分辨率（CSS 尺寸不变，画面只做一次拉伸）
-    if (dt > .045) slowFrames++; else slowFrames = Math.max(0, slowFrames - 2);
-    if (slowFrames > 24 && quality > .62) {
-      quality = quality > .82 ? .80 : .62;
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.8) * quality * (sharpZoom ? 1.18 : 1));
-      renderer.setSize(W, H, false);
-      slowFrames = 0;
+    // 低性能设备自动降低内部渲染分辨率（CSS 尺寸不变，画面只做一次拉伸）。
+    // 只用于网页端：壁纸模式下 rAF 停摆时看门狗补的帧 dt 恒为 0.1，会被当成连续慢帧，
+    // 而这里降下去就不回升——壁纸的分辨率不走这条路，掉帧只降特效档位（见 app.js）。
+    if (!(window.AW_DESKTOP && AW_DESKTOP.desk)) {
+      if (dt > .045) slowFrames++; else slowFrames = Math.max(0, slowFrames - 2);
+      if (slowFrames > 24 && quality > .62) {
+        quality = quality > .82 ? .80 : .62;
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, DPR_MAX) * quality * (sharpZoom ? 1.18 : 1));
+        renderer.setSize(W, H, false);
+        slowFrames = 0;
+      }
     }
     // 近景高清（LOD）：cam.zoom 越小越近，拉近后提高渲染分辨率，鱼鳞和鳍条更锐；离开后恢复
     var wantSharp = cam.zoom < .85;
     if (wantSharp !== sharpZoom) {
       sharpZoom = wantSharp;
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.8) * quality * (sharpZoom ? 1.18 : 1));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, DPR_MAX) * quality * (sharpZoom ? 1.18 : 1));
       renderer.setSize(W, H, false);
     }
     return env;
@@ -2617,6 +2960,10 @@
    * 自转不再是整圈：侧扁的鱼转到正面/背面就成了一片薄片，看着像模型塌了。
    * 改成绕初始角度小幅来回摆，始终呈 3/4 侧视；想换角度看直接拖拽。 */
   var V_SWIM_RATE = .42, V_SWAY_AMP = .20, V_SWAY_W = .32, vSwayT = 0;
+  /* 交互接管：拖转/缩放后 1.5s 内不叠加自摆，否则用户拖出来的角度会被摆动反向吃掉，
+   * 松手后画面还会自己漂回去——主页帧流的拖动尤其明显（主窗不知道那边在拖）。 */
+  var vHold = 0, V_HOLD = 1.5;
+  var vMixers = [];                   // 当前展示模型的动画器，viewerShow 时收集一次
 
   function viewerAttach(cv) {
     if (vRenderer) { vCanvas = cv; return; }
@@ -2640,8 +2987,9 @@
     });
     cv.addEventListener('pointermove', function (e) {
       if (!vDragging) return;
-      vYaw += (e.movementX || 0) * .009;
-      vPitch = clamp(vPitch + (e.movementY || 0) * .006, -1.3, 1.3);
+      vYaw += (e.movementX || 0) * .014;
+      vPitch = clamp(vPitch + (e.movementY || 0) * .008, -1.3, 1.3);
+      vHold = V_HOLD;
     });
     function endDrag() { vDragging = false; cv.classList.remove('dragging'); }
     cv.addEventListener('pointerup', endDrag);
@@ -2649,49 +2997,147 @@
     cv.addEventListener('wheel', function (e) {
       e.preventDefault();
       vDist = clamp(vDist + Math.sign(e.deltaY) * .5, 3, 9);
+      vHold = V_HOLD;
     }, { passive: false });
   }
 
-  function viewerShow(specId) {
+  /* 按需拉一份模型模板进 glbModels。缸里那套是启动时预载的，主页窗自建展示台时
+   * 没有这个前提（它只为自己正在看的那一个品种加载），所以给一个按需入口。 */
+  var tplWaiters = {};
+  function loadTemplate(sp, cb) {
+    var file = sp && sp.model && sp.model.file;
+    if (!file) { cb(); return; }
+    if (glbModels[file]) { cb(); return; }
+    if (tplWaiters[file]) { tplWaiters[file].push(cb); return; }
+    tplWaiters[file] = [cb];
+    /* 朝向必须跟 species 里的 model.yaw / model.pitch 一致，否则展示台里的鱼会侧躺 */
+    fetchGlb(file, false, function (gltf) {
+      if (gltf) {
+        try {
+          var mcfg = sp.model;
+          glbModels[file] = prepareModel(gltf, {
+            model: { file: file, yaw: mcfg.yaw || 0, pitch: mcfg.pitch || 0 }
+          });
+        } catch (e) { console.warn('展示台模板加载失败:', file, e); }
+      }
+      var list = tplWaiters[file] || [];
+      delete tplWaiters[file];
+      list.forEach(function (fn) { fn(); });
+    });
+  }
+
+  function viewerShow(specId, vary) {
     if (!vRenderer) return;
+    /* 原版模型到货后会就着同一个品种重建一次：这种重建保留用户已经拖出来的角度和缩放 */
+    var vkey = vary ? [vary.r, vary.g, vary.b, vary.sizeK, vary.dull, vary.gloss || 1].join(',') : '';
+    var again = vPivot.userData.showing === specId && (vPivot.userData.vkey || '') === vkey;
+    var keep = again ? [vYaw, vPitch, vDist, vSwayT] : null;
     while (vPivot.children.length) {
       var m = vPivot.children[0];
       vPivot.remove(m); disposeGroup(m);
     }
     var sp = D.get(specId);
     if (!sp) return;
-    var model = sp.kind === 'fish' ? buildFish(sp) : sp.kind === 'plant' ? buildPlant(sp) : buildInvert(sp);
+    /* 展示台看近景，用原版模型。缸里那个品种可能只加载了低细节版：先用它顶着，原版到了再重建 */
+    var file = sp.model && sp.model.file, mc = file && glbModels[file];
+    if (file && !mc) {
+      /* 主页窗自建展示台：这个品种的模板一次都没加载过，先拉一份，到了再重建一次 */
+      loadTemplate(sp, function () { if (vPivot.userData.showing === specId || !vPivot.userData.showing) viewerShow(specId, vary); });
+    } else if (mc && mc.lod && !mc.full && !mc.fullFailed) {
+      ensureFull(file, function () { if (vPivot.userData.showing === specId) viewerShow(specId, vary); });
+    }
+    wantFull = true;
+    var model = sp.kind === 'fish' ? buildFish(sp, vary)
+      : sp.kind === 'plant' ? buildPlant(sp) : buildInvert(sp, vary);
+    wantFull = false;
+    /* 水草没有骨骼也没有共享材质，个体色差直接在这里补；
+     * 鱼和螺虾的 GLB 分支已经在构建时 clone 过材质并施加过了。 */
+    if (sp.kind === 'plant' && vary) applyVaryToModel(model, vary);
     var box = new T.Box3().setFromObject(model), size = box.getSize(new T.Vector3()), ctr = box.getCenter(new T.Vector3());
-    var k = 2.6 / Math.max(size.x, size.y, size.z, .001);
+    /* sizeK 在归一化之后再乘：模型一律缩到画面里，个体大小差只能靠这一下补回来 */
+    var k = 2.6 / Math.max(size.x, size.y, size.z, .001) * (vary && vary.sizeK ? vary.sizeK : 1);
     model.scale.setScalar(k);
     model.position.set(-ctr.x * k, -ctr.y * k, -ctr.z * k);
     vPivot.add(model);
-    vYaw = .30; vPitch = .14; vDist = 5; vSwayT = 0;
+    vMixers.length = 0;
+    model.traverse(function (o) { if (o.userData && o.userData.mixer) vMixers.push(o.userData.mixer); });
+    vYaw = .30; vPitch = .14; vDist = 5; vSwayT = 0; vHold = 0;
+    if (keep) { vYaw = keep[0]; vPitch = keep[1]; vDist = keep[2]; vSwayT = keep[3]; }
+    vPivot.userData.showing = specId;
+    vPivot.userData.vkey = vkey;
   }
 
   function viewerFrame(dt) {
     if (!vRenderer || !vCanvas) return;
-    var cw = vCanvas.clientWidth, ch = vCanvas.clientHeight;
+    /* 屏外流画布（.pv-stream，fixed 定位在视口外但保留布局）拿得到 clientWidth；
+     * display:none 的画布拿不到，回落到 viewerStream 固定的 vW/vH。 */
+    var cw = vCanvas.clientWidth || vW, ch = vCanvas.clientHeight || vH;
     if (!cw || !ch) return;
     if (cw !== vW || ch !== vH) {
       vW = cw; vH = ch;
       vRenderer.setSize(cw, ch, false);
       vCam.aspect = cw / ch; vCam.updateProjectionMatrix();
     }
-    if (!vDragging) vSwayT += dt;
-    var yawNow = vYaw + (vDragging ? 0 : Math.sin(vSwayT * V_SWAY_W) * V_SWAY_AMP);
-    vPivot.traverse(function (o) { if (o.userData && o.userData.mixer) o.userData.mixer.update(dt * V_SWIM_RATE); });
+    /* 帧流画布（pvStream）只用来编码 JPEG：按 1× 像素渲染就够，4K 屏上省 4 倍填充率，
+     * 反正 336×252 的图再清楚也要过 JPEG。图鉴近景是肉眼看的大画布，保持设备像素比。 */
+    var wantDpr = (vCanvas.id === 'pvStream') ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    if (vRenderer.getPixelRatio() !== wantDpr) vRenderer.setPixelRatio(wantDpr);
+    /* 自摆只在没人操作时跑；松手后从零相位重新起摆（sin 0 = 0），不会突跳 */
+    if (vHold > 0) {
+      vHold = Math.max(0, vHold - dt);
+      if (vHold === 0) vSwayT = 0;
+    }
+    var swayOn = !vDragging && vHold <= 0;
+    if (swayOn) vSwayT += dt;
+    var yawNow = vYaw + (swayOn ? Math.sin(vSwayT * V_SWAY_W) * V_SWAY_AMP : 0);
+    /* mixer 在 viewerShow 里缓存好，别每帧 traverse 整棵树（60fps 下白烧主线程） */
+    for (var mi = 0; mi < vMixers.length; mi++) vMixers[mi].update(dt * V_SWIM_RATE);
     var cp = Math.cos(vPitch);
     vCam.position.set(Math.sin(yawNow) * cp * vDist, Math.sin(vPitch) * vDist, Math.cos(yawNow) * cp * vDist);
     vCam.lookAt(0, 0, 0);
     vRenderer.render(vScene, vCam);
   }
 
+  /* ---------- 桌面壳：图鉴实时 3D 流 ----------
+   * WebView2 多窗口下第二个窗口建 WebGL 会同步冻结主线程（实测踩坑），所以
+   * 主页窗拿不到自己的 GL。改由壁纸主窗把展示台渲到一块「屏外但保留布局」的
+   * 画布（pv-stream），JPEG 帧流回主页；拖转/缩放经命令回传。壁纸窗全程不
+   * 脱离 WorkerW，桌面鱼缸不受影响。 */
+  function viewerStream(cv, w, h) {
+    viewerAttach(cv);
+    if (!vRenderer) return false;
+    vCanvas = cv;
+    vW = w; vH = h;
+    try {
+      vRenderer.setSize(w, h, false);
+      cv.width = w; cv.height = h;
+      vCam.aspect = w / h; vCam.updateProjectionMatrix();
+      if (!vScene.background) vScene.background = new T.Color(0x0e3742);
+    } catch (e) { return false; }
+    return true;
+  }
+  function viewerOrbit(dyaw, dpitch) {
+    vYaw += dyaw;
+    vPitch = clamp(vPitch + (dpitch || 0), -1.3, 1.3);
+    vHold = V_HOLD;
+  }
+  function viewerZoom(dd) { vDist = clamp(vDist + dd, 3, 9); vHold = V_HOLD; }
+
   window.AW_RENDER = {
     attach: attach, resize: resize, draw: draw, drawIcon: drawIcon,
     projectSelected: projectSelected, resetView: resetView,
-    rebuild: rebuild, applyViewMode: applyViewMode,
-    viewerAttach: viewerAttach, viewerShow: viewerShow, viewerFrame: viewerFrame,
+    rebuild: rebuild, applyViewMode: applyViewMode, setQuality: setQuality, setDprMax: setDprMax,
+    worldInfo: function () { return { pxcm: PXCM, tankW: TANK.w }; },
+    viewerAttach: viewerAttach, viewerShow: viewerShow, viewerFrame: viewerFrame, parseVary: parseVary,
+    viewerStream: viewerStream, viewerOrbit: viewerOrbit, viewerZoom: viewerZoom,
+    /* 主页窗自建展示台要判断 WebGL 到底建没建起来（viewerAttach 失败不抛异常） */
+    viewerReady: function () { return !!vRenderer; },
+    /* 离线缩略图渲染用：先把品种模板拉到位，再调用 viewerShow，第一帧就是真模型 */
+    viewerPreload: function (specId, cb) {
+      var sp = D.get(specId);
+      if (!sp) { cb && cb(); return; }
+      loadTemplate(sp, function () { cb && cb(); });
+    },
     thumbErrors: function () { return window.__thumbErr || {}; },
     redrawThumb: function (sp) { drawThumbTo(sp, true); },
     hasIcon: function (file) { return !!thumbImgs[file]; },
@@ -2701,7 +3147,10 @@
       if (t === null) return 'null';
       return 'canvas ' + t.width + 'x' + t.height;
     },
-    modelState: function (f) { return glbModels[f] ? 'loaded len=' + glbModels[f].len.toFixed(3) : 'missing'; },
+    modelState: function (f) {
+      var mc = glbModels[f];
+      return mc ? 'loaded len=' + mc.len.toFixed(3) + (mc.lod ? ' lod' : '') + (mc.full ? ' +full' : '') : 'missing';
+    },
     glbInfo: function (f) {   // 诊断：dump 模板/克隆体的网格结构与材质
       var mc = glbModels[f];
       if (!mc) return 'missing';

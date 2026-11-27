@@ -35,6 +35,23 @@ ok(noPack.length === 0, '内嵌清单缺失: ' + (noPack.join(',') || '无'));
 ok(noThumb.length === 0, '静态图标缺失: ' + (noThumb.join(',') || '无'));
 ok(manifest.length >= used.size, '内嵌包共 ' + manifest.length + ' 个模型（允许有未引用的历史资产）');
 
+/* 共用基础种 GLB 的色型（蓝草尾 / 金斑马 / 大理石…）在列表里用「<glb>__<id>.png」这张
+ * 派生染色图，缺了会直接白图 —— 由 tools/mk_variant_thumbs.py 生成 */
+const noVariantIcon = [];
+for (const sp of D.creatures) {
+  if (!sp.model || !sp.model.file) continue;
+  const baseId = sp.variantOf || sp.breedGroup;
+  const base = baseId ? D.get(baseId) : null;
+  if (!base || !base.model || base.model.file !== sp.model.file) continue;   // 自带 GLB：用基础图
+  const A = sp.look || {}, B = base.look || {};
+  const differs = A.c1 !== B.c1 || (A.c2 || '') !== (B.c2 || '') ||
+    (A.c3 || '') !== (B.c3 || '') || (A.fin || '') !== (B.fin || '');
+  if (!differs) continue;                                                    // 只有 finMul 差异：无静态图可派生
+  if (!fs.existsSync(P('models', 'thumbs', sp.model.file + '__' + sp.id + '.png'))) noVariantIcon.push(sp.id);
+}
+ok(noVariantIcon.length === 0,
+  '变体染色图标缺失: ' + (noVariantIcon.join(',') || '无') + '（缺失时跑 python tools/mk_variant_thumbs.py）');
+
 console.log('\u30102\u3011基础品种模型覆盖');
 const base = D.creatures.filter(s => !s.variantOf);
 ok(base.every(s => !!s.model), base.length + ' 个基础品种全部有 3D 模型');
@@ -264,6 +281,73 @@ console.log('\u301010\u3011生物头数上限（水草不占名额、上限随�
   const rBig = SIM.addCreature(big, 'koi');
   ok(rBig.ok, '136cm 缸能买大型鱼（锦鲤）');
   ok(!rSmall.ok, '45cm 缸会拦住大型鱼（' + (rSmall.msg || '') + '）');
+}
+
+console.log('\u301011\u3011主页 3D 图标资产（assets/icons/*.png）');
+{
+  /* 主页图标从单色 SVG 换成了 3D 渲染贴图（tools/slice_icon_sheet.py 切出来的）。
+   * 贴图是二进制资产，最容易出现的坑是：代码里加了个新 key、忘了丢图，
+   * 页面上就是一片空白。这里把代码和 HTML 里用到 key 全抓出来对一遍。 */
+  const home = fs.readFileSync(P('js', 'home.js'), 'utf8');
+  const html = fs.readFileSync(P('index.html'), 'utf8');
+  const keys = new Set();
+  home.replace(/ico\(\s*'([a-z0-9_]+)'/g, (m, k) => { keys.add(k); return m; });
+  home.replace(/ico:\s*'([a-z0-9_]+)'/g, (m, k) => { keys.add(k); return m; });
+  html.replace(/data-ico="([a-z0-9_]+)"/g, (m, k) => { keys.add(k); return m; });
+  const missing = [], badSize = [], noAlpha = [];
+  for (const k of keys) {
+    const f = P('assets', 'icons', k + '.png');
+    if (!fs.existsSync(f)) { missing.push(k); continue; }
+    const b = fs.readFileSync(f);
+    const w = b.readUInt32BE(16), h = b.readUInt32BE(20), colorType = b[25];
+    if (w !== h || w < 64) badSize.push(k + ' ' + w + 'x' + h);
+    if (colorType !== 6) noAlpha.push(k);          // 6 = RGBA
+  }
+  ok(missing.length === 0, keys.size + ' 个图标引用都有对应 PNG，缺: ' + (missing.join(',') || '无'));
+  ok(badSize.length === 0, '图标为正方形且 ≥64px: ' + (badSize.join(',') || 'OK'));
+  ok(noAlpha.length === 0, '图标带透明通道（RGBA）: ' + (noAlpha.join(',') || 'OK'));
+  const extra = fs.readdirSync(P('assets', 'icons'))
+    .filter(f => f.endsWith('.png'))
+    .map(f => f.replace(/\.png$/, ''))
+    .filter(k => !keys.has(k));
+  ok(extra.length === 0, '没有多余图（未引用）: ' + (extra.join(',') || '无'));
+}
+
+console.log('\u301012\u3011低细节模型（models/lod/：缸里的个体用它，图鉴近景用原版）');
+{
+  /* 低细节版由 python tools/make_lod.py 从原版减面而来，改了 / 新增了模型就得重新生成。
+   * 这里查三件事：该有的都有；清单（js/models.js 的 AW_MODEL_LOD）和目录一致；
+   * 每个低细节版只换了网格 —— 骨骼、动画、材质、顶点属性的编号都必须和原版一模一样。 */
+  const glbJson = rel => {
+    const d = fs.readFileSync(P(rel));
+    return JSON.parse(d.slice(20, 20 + d.readUInt32LE(12)).toString());
+  };
+  const trisOf = g => g.accessors[g.meshes[0].primitives[0].indices].count / 3;
+  const sig = g => JSON.stringify([g.skins, g.animations, g.nodes, g.meshes[0].primitives[0], g.materials, g.textures,
+    (g.images || []).map(i => [i.mimeType, i.name])]);
+  const creatureFiles = [...new Set(D.creatures.filter(s => s.model).map(s => s.model.file))];
+  const lodDir = P('models', 'lod');
+  const have = fs.existsSync(lodDir) ? fs.readdirSync(lodDir).filter(f => f.endsWith('.glb')).sort() : [];
+  const noLod = creatureFiles.filter(f => trisOf(glbJson('models/' + f)) >= 8000 && have.indexOf(f) < 0);
+  ok(noLod.length === 0, creatureFiles.length + ' 个生物模型中 ' + have.length + ' 个有低细节版；面数不少却没有的: '
+    + (noLod.join(',') || '无') + (noLod.length ? '（跑 python tools/make_lod.py）' : ''));
+  const orphan = have.filter(f => creatureFiles.indexOf(f) < 0);
+  ok(orphan.length === 0, 'models/lod 里没有多余的（品种已不用的）: ' + (orphan.join(',') || '无'));
+  const m = fs.readFileSync(P('js', 'models.js'), 'utf8').match(/AW_MODEL_LOD\s*=\s*(\[[\s\S]*?\])/);
+  const listed = m ? JSON.parse(m[1]).sort() : [];
+  ok(JSON.stringify(listed) === JSON.stringify(have), 'js/models.js 的 AW_MODEL_LOD 与 models/lod 目录一致'
+    + (JSON.stringify(listed) === JSON.stringify(have) ? '' : '（重新跑 node tools/build-models.js）'));
+  const mismatch = [], notFewer = [], badLodNormals = [];
+  for (const f of have) {
+    const a = glbJson('models/' + f), b = glbJson('models/lod/' + f);
+    if (sig(a) !== sig(b)) mismatch.push(f);
+    if (!(trisOf(b) < trisOf(a))) notFewer.push(f);
+    const n = zeroNormalsOf('lod/' + f);
+    if (n) badLodNormals.push(f + ':' + n);
+  }
+  ok(mismatch.length === 0, '低细节版的骨骼 / 动画 / 材质 / 属性编号与原版一致' + (mismatch.length ? '（异常: ' + mismatch.join(',') + '）' : ''));
+  ok(notFewer.length === 0, '低细节版面数确实少于原版' + (notFewer.length ? '（异常: ' + notFewer.join(',') + '）' : ''));
+  ok(badLodNormals.length === 0, '低细节版无零法线' + (badLodNormals.length ? '（异常: ' + badLodNormals.join(',') + '）' : ''));
 }
 
 console.log(fail ? '\n\u274c 失败 ' + fail + ' 项' : '\n\u2705 全部通过');

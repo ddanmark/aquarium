@@ -31,9 +31,42 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
+/* 缩略图离线渲染的接收端（tools/thumbs.html 会往这两个端点打）：
+ *   POST /__thumb?name=<文件名>   body 是 PNG 二进制
+ *   GET  /__done                页面渲完调一次，编排脚本靠它判断结束
+ *   GET  /__status              编排脚本轮询
+ * 只在这一个进程内记状态，正常静态服务行为不受影响。 */
+let thumbDone = false, thumbCount = 0;
+
 http.createServer((req, res) => {
   let pathname = decodeURIComponent(url.parse(req.url).pathname);
   if (pathname === '/') pathname = '/index.html';
+
+  if (req.method === 'POST' && pathname === '/__thumb') {
+    const name = String(url.parse(req.url, true).query.name || '').replace(/[^\w.\-]/g, '');
+    if (!name) { res.writeHead(400).end('bad name'); return; }
+    const dir = path.join(ROOT, 'models', 'thumbs');
+    fs.mkdirSync(dir, { recursive: true });
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      fs.writeFileSync(path.join(dir, name), buf);
+      thumbCount++;
+      res.writeHead(200, { 'Content-Type': 'text/plain' }).end('ok ' + buf.length);
+    });
+    return;
+  }
+  if (pathname === '/__done') {
+    thumbDone = true;
+    res.writeHead(200, { 'Content-Type': 'text/plain' }).end('done');
+    return;
+  }
+  if (pathname === '/__status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ done: thumbDone, count: thumbCount }));
+    return;
+  }
 
   // 目录穿越防护：解析后必须仍在 ROOT 内
   const target = path.resolve(ROOT, '.' + pathname);

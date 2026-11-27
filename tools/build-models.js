@@ -31,11 +31,19 @@ const names = files.map(f => {
 });
 
 const VER = String(Date.now());
+/* models/lod/<同名>.glb 是低细节版（tools/make_lod.py 生成）：鱼缸里用它，图鉴近景用原版。
+ * 不给它打 base64 包 —— file:// 打开时没有低细节版，照旧用原版；只在清单里列出哪些模型有，
+ * http 下（网页、桌面壳）渲染层据此决定缸里加载哪一份。 */
+const lodDir = path.join(modelsDir, 'lod');
+const lod = fs.existsSync(lodDir)
+  ? fs.readdirSync(lodDir).filter(f => f.toLowerCase().endsWith('.glb') && files.includes(f)).sort()
+  : [];
 const index = '/* 自动生成（node tools/build-models.js）：模型清单。' +
   '真正的 base64 在 js/models/<名字>.js 里，按需注入。 */\n' +
   'window.AW_MODELS = window.AW_MODELS || {};\n' +
   'window.AW_MODEL_FILES = ' + JSON.stringify(names, null, 2) + ';\n' +
+  'window.AW_MODEL_LOD = ' + JSON.stringify(lod, null, 2) + ';\n' +
   'window.AW_MODEL_VER = ' + JSON.stringify(VER) + ';\n';
 fs.writeFileSync(indexPath, index);
 console.log('打包了 ' + files.length + ' 个模型（合计 ' + (total / 1048576).toFixed(1) +
-  ' MB base64，按需加载）→ js/models/ + js/models.js');
+  ' MB base64，按需加载；其中 ' + lod.length + ' 个有低细节版）→ js/models/ + js/models.js');

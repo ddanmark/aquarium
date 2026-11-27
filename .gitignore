@@ -15,12 +15,24 @@ js/models/
 
 # ===== 开发期临时页面（依赖 models/_raw 原图，不入库）=====
 models/compare-new-fish.html
+# tools/_preview_home.js 生成的本地主页预览（注入 __TAURI__ 桩，仅供目检）
+_preview_home.html
+
+# ===== 调试截图与临时对比图（浏览器自检产物，不入库）=====
+.playwright-mcp/
+_tmp_thumbs/
 
 # ===== 工具与运行时 =====
 tools/__pycache__/
 *.pyc
 *.log
 node_modules/
+package-lock.json
+
+# ===== 桌面壳（Tauri）=====
+src-tauri/target/
+src-tauri/gen/
+desktop-dist/
 
 # ===== 系统与编辑器 =====
 .DS_Store

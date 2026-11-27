@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<!-- 页面在 tools/ 下，而 render.js 里 fetchGlb 用的是 'models/xxx.glb' 这种相对路径；
+     不把 base 指回站点根，请求会变成 /tools/models/... 全 404，拿到的只能是程序化占位模型 -->
+<base href="/">
+<title>缩略图离线渲染</title>
+<style>
+  body{margin:0;background:#101b20;color:#cfe6ec;font:13px/1.6 system-ui,sans-serif}
+  #cv{display:block;width:528px;height:360px}
+  #log{padding:8px 12px;font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap;max-height:260px;overflow:auto}
+</style>
+</head>
+<body>
+<!-- 用页面里那套 three.js + render.js 的展示台直接渲缩略图：
+     颜色、材质、PBR、变体染色全部走同一份代码，渲染结果 = 桌面弹层里看到的样子。 -->
+<canvas id="cv"></canvas>
+<div id="log">准备中…</div>
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/GLTFLoader.js"></script>
+<script src="/vendor/SkeletonUtils.js"></script>
+<script src="/js/models.js"></script>
+<script src="/js/species.js"></script>
+<script src="/js/render.js"></script>
+<script>
+(function () {
+  var W = 528, H = 360;              // 原 176×120 的 3 倍，比例不变
+  var BG = '#0d3c4c';                // 与旧缩略图的 QR_BG(13,60,76) 同色
+  var cv = document.getElementById('cv');
+  var logEl = document.getElementById('log');
+  function log(s) { logEl.textContent += '\n' + s; }
+
+  /* 与 home.js 的 thumbOf() 一字不差：variantOf（图鉴合并的色型/鳍型）和
+   * breedGroup（商店独立出售的培育品种）都要判断，且配色确实不同才出变体图。
+   * app.js 那份只认 breedGroup，是旧实现，这里不能照抄。 */
+  function lookDiffers(a, b) {
+    var A = a.look || {}, B = b.look || {};
+    return A.c1 !== B.c1 || (A.c2 || '') !== (B.c2 || '') ||
+      (A.c3 || '') !== (B.c3 || '') || (A.fin || '') !== (B.fin || '');
+  }
+  function thumbName(sp) {
+    var baseId = sp.variantOf || sp.breedGroup;
+    var base = baseId ? AW_DATA.get(baseId) : null;
+    if (base && base.model && base.model.file === sp.model.file && lookDiffers(sp, base)) {
+      return sp.model.file + '__' + sp.id + '.png';
+    }
+    return sp.model.file + '.png';
+  }
+
+  /* 去重：多个品种共用一个 GLB 且都不是变体时，只渲一张基础图。
+   * ?only=a,b 只渲指定模型（按模型文件名，可带或不带 .png），调色时几秒出图。 */
+  function collect() {
+    var only = null;
+    var q = (location.search.match(/[?&]only=([^&]*)/) || [])[1];
+    if (q) {
+      only = {};
+      decodeURIComponent(q).split(',').forEach(function (s) {
+        s = s.trim().replace(/\.png$/, '');
+        if (s) only[s] = 1;
+      });
+    }
+    var out = [], seen = {};
+    (AW_DATA.creatures || []).forEach(function (sp) {
+      if (!sp.model || !sp.model.file) return;
+      var name = thumbName(sp);
+      if (seen[name]) return;
+      if (only && !only[sp.model.file] && !only[name] && !only[sp.id]) return;
+      seen[name] = 1;
+      out.push({ id: sp.id, name: name });
+    });
+    return out;
+  }
+
+  var outCv = document.createElement('canvas');
+  outCv.width = W; outCv.height = H;
+  var ox = outCv.getContext('2d');
+
+  function shoot() {
+    ox.fillStyle = BG;
+    ox.fillRect(0, 0, W, H);
+    ox.drawImage(cv, 0, 0, W, H);
+    var data = outCv.toDataURL('image/png');
+    var bin = atob(data.slice(data.indexOf(',') + 1));
+    var arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  /* 让骨架动画走一小步，避免出图停在 T-pose；dt 小、帧数少，自摆偏移可忽略 */
+  function renderFrames() {
+    for (var i = 0; i < 8; i++) AW_RENDER.viewerFrame(0.05);
+  }
+
+  function done() { log('DONE'); fetch('/__done').catch(function () { }); }
+
+  function run() {
+    if (!window.AW_RENDER || !AW_RENDER.viewerAttach) { log('AW_RENDER 缺失'); done(); return; }
+    AW_RENDER.viewerAttach(cv);
+    if (!AW_RENDER.viewerReady()) { log('WebGL 建不起来'); done(); return; }
+    var list = collect();
+    log('待渲染 ' + list.length + ' 张');
+    /* 调色排错用：把带 tint 的品种打出来，一眼看出是不是吃了旧 js */
+    (AW_DATA.creatures || []).forEach(function (sp) {
+      if (sp.model && sp.model.tint) log('tint ' + sp.id + ' ' + JSON.stringify(sp.model.tint));
+    });
+    var i = 0;
+    function step() {
+      if (i >= list.length) { done(); return; }
+      var it = list[i++];
+      AW_RENDER.viewerPreload(it.id, function () {
+        AW_RENDER.viewerShow(it.id);
+        renderFrames();
+        var bytes = shoot();
+        fetch('/__thumb?name=' + encodeURIComponent(it.name), { method: 'POST', body: bytes })
+          .then(function () { log('OK   ' + it.name + '  ' + (bytes.length / 1024).toFixed(0) + 'KB'); })
+          .catch(function (e) { log('FAIL ' + it.name + '  ' + e); })
+          .then(function () { setTimeout(step, 0); });
+      });
+    }
+    step();
+  }
+  run();
+})();
+</script>
+</body>
+</html>

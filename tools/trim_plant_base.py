@@ -91,15 +91,27 @@ def plate_depth(P, n, hi_end):
     return depth, H
 
 
+def _frac(name):
+    for i, a in enumerate(sys.argv):
+        if a == name and i + 1 < len(sys.argv):
+            return float(sys.argv[i + 1])
+    return None
+
+
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    argv = sys.argv[1:]
+    skip = set()
+    for i, a in enumerate(argv):
+        if a == '--cut' and i + 1 < len(argv):
+            skip.add(i + 1)
+    args = [a for i, a in enumerate(argv)
+            if not a.startswith('--') and i not in skip and a not in ('min', 'max')]
     dry = '--dry' in sys.argv
     if len(args) < 1:
         print(__doc__)
         raise SystemExit(1)
     src = args[0]
     dst = args[1] if len(args) > 1 else src.replace('.glb', '_nobase.glb')
-
     d = open(src, 'rb').read()
     jl = struct.unpack('<I', d[12:16])[0]
     g = json.loads(d[20:20 + jl])
@@ -116,10 +128,19 @@ def main():
 
     d_hi, H = plate_depth(P, n, True)
     d_lo, _ = plate_depth(P, n, False)
-    use_hi = d_hi >= d_lo
-    depth = d_hi if use_hi else d_lo
+    # 浮水草这类「叶子本身就很宽」的模型，自动识别会把叶层当成盘。
+    # 可以用 --cut 0.12 --end min 显式指定「从 z 最小端起切掉总高的 12%」。
+    cutfrac = _frac('--cut')
+    if cutfrac is not None:
+        end = 'max' if 'max' in sys.argv else 'min'
+        d_hi, d_lo = (H * cutfrac, 0.0) if end == 'max' else (0.0, H * cutfrac)
+        use_hi = end == 'max'
+        depth = H * cutfrac
+    else:
+        use_hi = d_hi >= d_lo
+        depth = d_hi if use_hi else d_lo
     base = os.path.basename(src)
-    if depth <= 0 or depth > H * 0.035:
+    if depth <= 0 or (cutfrac is None and depth > H * 0.035):
         print('%s: 未识别到底座盘（上端 %.3f / 下端 %.3f / 总高 %.3f），原样输出'
               % (base, d_hi, d_lo, H))
         if not dry:

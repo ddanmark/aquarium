@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<!-- 全品种×色型扫描器：?sweep=1 自动轮播所有物种（Playwright 逐帧截图用）
+     手动模式：?id=<model文件或specId> 展示单只 -->
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><title>dex sweep</title>
+<style>body{margin:0;background:#123}#btn{position:fixed;top:10px;left:10px;z-index:99;padding:8px 14px}
+#wrap{position:fixed;inset:0;display:none;background:rgba(6,30,38,.9)}#wrap.open{display:block}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+#x{position:absolute;top:14px;right:18px;color:#fff;font-size:18px;cursor:pointer}
+#lb{position:fixed;left:10px;bottom:10px;color:#fff;font-size:16px;z-index:99}</style>
+</head>
+<body>
+<button id="btn">点开测试</button>
+<div id="wrap"><canvas id="cv"></canvas><span id="x">✕</span><span id="lb"></span></div>
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/GLTFLoader.js"></script>
+<script src="/vendor/SkeletonUtils.js"></script>
+<script src="/js/species.js"></script>
+<script src="/js/pinyin.js"></script>
+<script>
+var T = THREE;
+var btn = document.getElementById('btn'), wrap = document.getElementById('wrap'), cv = document.getElementById('cv'), lb = document.getElementById('lb');
+console.log('three', T.REVISION, 'SkeletonUtils', !!T.SkeletonUtils, 'species', (window.AW_DATA ? AW_DATA.creatures.length : 0));
+
+var renderer = new T.WebGLRenderer({ canvas: cv, antialias: true, alpha: true });
+renderer.setClearColor(0x06263a, 0.25);
+var scene = new T.Scene();
+scene.add(new T.AmbientLight(0xffffff, 1.6));
+var key = new T.DirectionalLight(0xffffff, 1.6); key.position.set(2, 3, 4); scene.add(key);
+var cam = new T.PerspectiveCamera(36, 1, .1, 100);
+var pivot = new T.Group(); scene.add(pivot);
+var loader = new T.GLTFLoader();
+var current = null, mixer = null, raf = 0, dist = 8;
+var st = { yaw: .6, pitch: .18, dragging: false, x: 0, y: 0, auto: true };
+
+function resize() {
+  var w = cv.clientWidth || 1, h = cv.clientHeight || 1;
+  renderer.setSize(w, h, false);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  cam.aspect = w / h; cam.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+
+window.showSpecies = function (specId, label) {
+  var sp = (window.AW_DATA && AW_DATA.get(specId)) || null;
+  var file = sp && sp.model && sp.model.file ? sp.model.file : (specId.endsWith('.glb') ? specId : specId + '.glb');
+  lb.textContent = label || specId;
+  wrap.classList.add('open');
+  resize();
+  var t0 = performance.now();
+  loader.load('/models/' + file, function (gltf) {
+    if (current) { pivot.remove(current); current = null; }
+    if (mixer) { mixer = null; }
+    console.log('glb', file, Math.round(performance.now() - t0) + 'ms anims=' + gltf.animations.length);
+    var inst = T.SkeletonUtils.clone(gltf.scene);
+    var box = new T.Box3().setFromObject(inst), size = box.getSize(new T.Vector3());
+    var k = 4.2 / Math.max(.001, size.x, size.y, size.z);
+    inst.scale.setScalar(k);
+    var ctr = new T.Box3().setFromObject(inst).getCenter(new T.Vector3());
+    inst.position.set(-ctr.x, -ctr.y, -ctr.z);
+    pivot.add(inst); current = inst;
+    var clip = null;
+    for (var i = 0; i < gltf.animations.length; i++) if (gltf.animations[i].name !== 'Turn') { clip = gltf.animations[i]; break; }
+    if (clip) { mixer = new T.AnimationMixer(inst); mixer.clipAction(clip).play(); }
+    console.log('spawned', label || specId, 'clip=' + (clip && clip.name));
+  }, undefined, function (err) { console.error('glb FAILED', file, err); });
+  if (!raf) frame();
+};
+
+function frame() {
+  raf = requestAnimationFrame(frame);
+  if (st.auto) st.yaw += .004;
+  if (mixer) mixer.update(.016);
+  cam.position.set(Math.sin(st.yaw) * Math.cos(st.pitch) * dist, Math.sin(st.pitch) * dist + 1, Math.cos(st.yaw) * Math.cos(st.pitch) * dist);
+  cam.lookAt(0, 0, 0);
+  renderer.render(scene, cam);
+}
+
+btn.addEventListener('click', function () { wrap.classList.add('open'); resize(); if (!raf) frame(); });
+document.getElementById('x').addEventListener('click', function () {
+  wrap.classList.remove('open');
+  cancelAnimationFrame(raf); raf = 0;
+});
+
+/* 自动扫谱器：?sweep=1 每 1.4s 轮播一个（标题报告进度） */
+if (/sweep=1/.test(location.search)) {
+  window.addEventListener('load', function () {
+    btn.click();
+    var list = (window.AW_DATA && AW_DATA.creatures) || [];
+    var i = 0;
+    setInterval(function () {
+      if (i >= list.length) { document.title = 'SWEEP_DONE ' + list.length; return; }
+      var sp = list[i];
+      showSpecies(sp.id, (i + 1) + '/' + list.length + ' ' + sp.name + ' [' + sp.id + ']');
+      document.title = 'SWEEP ' + i + '/' + list.length + ' ' + sp.id;
+      i++;
+    }, 1400);
+  });
+}
+/* 手动单只：?id=xxx */
+var m = /[?&]id=([\w-]+)/.exec(location.search);
+if (m) window.addEventListener('load', function () { btn.click(); showSpecies(m[1], m[1]); });
+</script>
+</body>
+</html>

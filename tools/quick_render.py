@@ -59,6 +59,16 @@ elif _AXIS == 'x':
     P = [(y, -x, z) for (x, y, z) in P]
     if N:
         N = [(ny, -nx, nz) for (nx, ny, nz) in N]
+# QR_YAW 必须放在扶正之后：语义与 render.js 的 model.yaw 一致（绕世界 Y 轴转），
+# 这样螺/虾缩略图才能复现 3D 里的朝向。放在扶正前会绕模型自己的「躺轴」转，
+# 等于给画面加了一个横滚，越转越歪。
+_YAW = float(os.environ.get('QR_YAW', '0') or 0)
+if _YAW:
+    _r = math.radians(_YAW)
+    _c, _s = math.cos(_r), math.sin(_r)
+    P = [(x * _c + z * _s, y, -x * _s + z * _c) for (x, y, z) in P]
+    if N:
+        N = [(nx * _c + nz * _s, ny, -nx * _s + nz * _c) for (nx, ny, nz) in N]
 
 # 基础色贴图
 tex = None

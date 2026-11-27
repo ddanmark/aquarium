@@ -1,0 +1,9 @@
+{
+  "$schema": "gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "澄屿桌面壳基础权限：事件通道（托盘命令/光标/挂起/主页同步）等核心能力",
+  "windows": ["main*", "home", "detail"],
+  "permissions": [
+    "core:default"
+  ]
+}

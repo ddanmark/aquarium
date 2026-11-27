@@ -1,0 +1,8 @@
+{
+  "type": "web",
+  "title": "澄屿 · 3D 生态水族箱",
+  "preview": "models/thumbs/koi_rigged.glb.png",
+  "description": "会自己长大的水下世界：鱼在桌面上进食、长大、繁殖，水草产氧，硝化系统运转。存档在本机。",
+  "author": "Nasblance",
+  "license": "MIT"
+}

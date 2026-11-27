@@ -9,7 +9,10 @@ const SIM = window.AW_SIM;
 
 const DAYS = Number(process.argv[2] || 60);
 const s = SIM.create();
-s.speed = 16;
+/* 倍速会影响「鱼能吃到几口」：饲料按游戏分钟腐烂，鱼却按现实动画时钟游，
+ * 倍速越高，一餐能游的时间越短。5000× 只适合看水质/金钱，不适合看饥饿与健康；
+ * 想看真实手感请传 300 以下（第 3 个参数）。 */
+s.speed = Number(process.argv[3] || 5000);  // 现实倍速
 
 function line(tag) {
   const env = SIM.getEnv(s);
@@ -21,7 +24,6 @@ function line(tag) {
     '氨氮', String(Math.round(s.ammonia)).padStart(3),
     '硝酸', String(Math.round(s.nitrate)).padStart(3),
     '溶氧', String(Math.round(s.oxygen)).padStart(3), '温', s.temp.toFixed(1),
-    '藻', String(Math.round(s.algae)).padStart(3),
     '浑浊', String(Math.round(s.suspended)).padStart(3),
     '水质', String(env.water).padStart(3),
     '健康', hp.toFixed(2),

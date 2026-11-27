@@ -41,7 +41,7 @@ ok(badLayer.length === 0,
 const s = SIM.create();
 s.coins = 999999;
 s.paused = false;
-s.speed = 1;
+s.speed = 60;   // 现实 240 秒 = 240 游戏分钟（与旧 1× 时间轴一致）
 const bought = {};
 inverts.forEach(sp => {
   bought[sp.id] = 0;

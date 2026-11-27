@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>澄屿 · 3D 生态水族箱</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="style.css?v=20261117d">
+<link rel="stylesheet" href="style.css?v=20261127b">
+<script>/* 桌面壳模式：首帧前就收起 UI（见 js/desktop.js） */ if (window.__TAURI__ && /mode=desk/.test(location.search)) document.documentElement.classList.add('desk');</script>
 </head>
 <body>
 <div class="app">
@@ -36,9 +37,9 @@
         <span class="coin-dot"></span><b id="coinValue">200</b><small>贝壳币</small>
       </div>
       <div class="speed-group" id="speedGroup">
-        <button data-speed="1" class="active">1×</button>
-        <button data-speed="4">4×</button>
-        <button data-speed="16">16×</button>
+        <button data-speed="1">1×</button>
+        <button data-speed="100" class="active">100×</button>
+        <button data-speed="1000">1000×</button>
       </div>
       <button class="ghost-btn" id="pauseBtn">暂停</button>
       <button class="ghost-btn" id="fullBtn">全屏</button>
@@ -64,7 +65,6 @@
       <button class="care-btn" id="residentBtn">🐟 居民</button>
       <button class="care-btn" id="dexBtn">📖 图鉴</button>
       <button class="care-btn" id="waterBtn">换水</button>
-      <button class="care-btn" id="scrubBtn">擦藻</button>
       <button class="care-btn" id="treatBtn">下药</button>
       <button class="care-btn" id="resetViewBtn">复位视角</button>
       <button class="care-btn" id="settingsBtn">设置</button>
@@ -165,7 +165,7 @@
       <div class="rock-row" id="rockColors"></div>
       <div class="rock-row"><span class="rock-lab">大小</span><input type="range" id="rockSize" min="0.6" max="1.6" step="0.1"><span class="rock-lab">数量</span><input type="range" id="rockCount" min="2" max="7" step="1"></div>
       <h3>自动化管家</h3>
-      <p class="set-note">挂机也能把缸养好：定时喂食换水擦藻、日照开关灯、缺氧自动打氧、发现病鱼自动下药。</p>
+      <p class="set-note">挂机也能把缸养好：定时喂食换水、日照开关灯、缺氧自动打氧、按品种适温恒温、发现病鱼自动下药。</p>
       <div class="auto-list" id="autoOptions"></div>
       <h3>观看方式</h3>
       <div class="seg" id="viewOptions">
@@ -186,13 +186,13 @@
       <h3>2. 给成员起个名字</h3>
       <p>在右侧「缸内居民」里选一位成员，详情卡里可以输入名字并按「命名」，名字会显示在 3D 标签和列表上。它们不只是长大：吃得饱、水质好会繁殖；水质恶化、温差、应激会让它们<b>生病</b>（体色发暗、食欲下降），拖久了会转成重症甚至死亡；活到寿命后段会进入老年，游得慢、颜色变淡，最后寿终正寝。</p>
       <h3>3. 先布景，再放鱼</h3>
-      <p>点工具条上的「<b>商店</b>」「<b>居民</b>」按钮，会在缸体两侧打开侧栏（不会挡住画面）：买鱼、水草、螺虾和设备，看居民详情和水族日志。<b>买鱼时可以先选色型和鳍型</b>：斑马鱼有野生蓝纹、金色、豹纹，还能勾长鳍蝶翼；鼠鱼有熊猫、白鼠、花椒、绿铜、白化等常见品系。工具条切到「<b>布景摆位</b>」可以直接按住水草拖到心仪的位置；底砂坡度和石头的形状、颜色、大小都在「设置」里调整。水草白天光合产氧、吸收硝酸盐，还能压住藻类；灯太弱阳性草会黄叶徒长，灯太强又容易爆藻。缸体尺寸、底砂、观看方式都在「设置」里。</p>
+      <p>点工具条上的「<b>商店</b>」「<b>居民</b>」按钮，会在缸体两侧打开侧栏（不会挡住画面）：买鱼、水草、螺虾和设备，看居民详情和水族日志。<b>买鱼时可以先选色型和鳍型</b>：斑马鱼有野生蓝纹、金色、豹纹，还能勾长鳍蝶翼；鼠鱼有熊猫、白鼠、花椒、绿铜、白化等常见品系。工具条切到「<b>布景摆位</b>」可以直接按住水草拖到心仪的位置；底砂坡度和石头的形状、颜色、大小都在「设置」里调整。水草白天光合产氧、吸收硝酸盐；灯太弱阳性草会黄叶徒长，灯太强水草反而容易烧叶。缸体尺寸、底砂、观看方式都在「设置」里。</p>
       <h3>4. 分层与食性是有讲究的</h3>
-      <p>孔雀鱼、斗鱼守着水面，红绿灯、斑马鱼在中层成群，鼠鱼和异型在缸底翻砂刮藻。<b>浮料喂上层，沉料喂底层</b>；没被吃掉的会变成残饵污染水体。鼠鱼、螺和虾能帮忙清残饵，小精灵异型只认缸壁上的藻。</p>
+      <p>孔雀鱼、斗鱼守着水面，红绿灯、斑马鱼在中层成群，鼠鱼和异型在缸底翻砂觅食。<b>浮料喂上层，沉料喂底层</b>；没被吃掉的会变成残饵污染水体。鼠鱼、螺和虾能帮忙清残饵，小精灵异型只认螺旋藻片——缸里有它就别忘了让管家喂。</p>
       <h3>5. 卖鱼看季节，也看养功</h3>
       <p>详情卡会给出<b>实时估价</b>：品种基准价 × 体型 × 年龄阶段 × 健康 × 是否生病 × 当季行情。春季繁殖季最贵，冬季最便宜；同一条鱼养得越大、越健康，卖价越高，老鱼会贬值。生病时卖不上价，先「下药」治好比急着出手划算。</p>
       <h3>6. 维护水体与光线</h3>
-      <p>鱼便和残饵分解成氨氮，过滤器里的硝化菌把它转成硝酸盐，靠换水和速生水草移出。溶氧不足时鱼会浮头。光线是实时的：<b>夜里关灯缸里会明显变黑</b>，开弱/中/强三档灯，亮度会一档档亮起来；白天即使不开灯也有自然光。「设置」里还有<b>自动化管家</b>：定时喂食、定时换水、自动擦藻、日照时段自动开关灯、溶氧偏低自动打氧、发现病鱼自动下药，挂着也能把缸养好。默认 1× 下约 72 秒现实时间过一天，16× 约 5 秒一天，能很快看见鱼长大，但也更需勤投喂。</p>
+      <p>鱼便和残饵分解成氨氮，过滤器里的硝化菌把它转成硝酸盐，靠换水和速生水草移出。溶氧不足时鱼会浮头。光线是实时的：<b>夜里关灯缸里会明显变黑</b>，开弱/中/强三档灯，亮度会一档档亮起来；白天即使不开灯也有自然光。「设置」里还有<b>自动化管家</b>：定时喂食、定时换水、日照时段自动开关灯、溶氧偏低自动打氧、按品种恒温、发现病鱼自动下药，挂着也能把缸养好。默认 1× 下约 72 秒现实时间过一天，16× 约 5 秒一天，能很快看见鱼长大，但也更需勤投喂。</p>
       <p class="fine">这是一个简化的教育性生态模拟：参数为求可玩性做过压缩，不作为真实饲养的精确处方。模型为程序化生成的写实风格 3D 几何，非照片扫描资产。</p>
     </div>
   </div>
@@ -235,16 +235,233 @@
   </div>
 </div>
 
+<div class="pv-wrap" id="pvWrap" hidden>
+  <div class="pv-head" data-tauri-drag-region>
+    <span id="pvCaption"></span>
+    <button class="pv-close" id="pvClose">✕</button>
+  </div>
+  <canvas id="pvCanvas"></canvas>
+  <div class="pv-info" id="pvInfo"></div>
+  <div class="pv-tip">拖动旋转 · 滚轮缩放 · Esc 关闭</div>
+</div>
+
+<canvas id="pvStream" class="pv-stream" width="448" height="336"></canvas>
+
 <div class="toast" id="toast"></div>
 
-<script src="vendor/three.min.js?v=20261117d"></script>
-<script src="vendor/GLTFLoader.js?v=20261117d"></script>
-<script src="vendor/SkeletonUtils.js?v=20261117d"></script>
-<script src="js/models.js?v=20261117d"></script>
-<script src="js/species.js?v=20261117d"></script>
-<script src="js/pinyin.js?v=20261117d"></script>
-<script src="js/sim.js?v=20261117d"></script>
-<script src="js/render.js?v=20261117d"></script>
-<script src="js/app.js?v=20261117d"></script>
+<!-- 桌面壳·软件主页（?mode=home，见 js/home.js）：左侧竖栏 tab + 内容区 -->
+<div class="home-shell">
+  <aside class="home-side">
+    <div class="home-brand">
+      <svg viewBox="0 0 48 48" width="30" height="30" aria-hidden="true"><path d="M5 26c6-9 14-13 22-13 7 0 12 4 16 9-4 9-11 14-19 14-8 0-15-4-19-10z" fill="#2b9aa6"/><circle cx="15" cy="25" r="2.1" fill="#fff"/></svg>
+      <div><b>澄屿</b><span>水族主页</span></div>
+    </div>
+    <nav class="home-nav" id="homeNav">
+      <button data-tab="overview" class="active"><span class="ico-slot" data-ico="overview"></span>概览</button>
+      <button data-tab="shop"><span class="ico-slot" data-ico="shop"></span>商店</button>
+      <button data-tab="residents"><span class="ico-slot" data-ico="residents"></span>居民</button>
+      <button data-tab="log"><span class="ico-slot" data-ico="log"></span>日志</button>
+      <button data-tab="ach"><span class="ico-slot" data-ico="ach"></span>成就</button>
+      <button data-tab="setup"><span class="ico-slot" data-ico="setup"></span>管家</button>
+      <button data-tab="display"><span class="ico-slot" data-ico="display"></span>显示</button>
+    </nav>
+    <div class="home-foot"><b id="homeVersion"></b></div>
+  </aside>
+
+  <main class="home-main">
+    <section class="home-tab active" id="ht-overview">
+      <div class="home-metrics" id="homeMetrics"></div>
+
+      <div class="home-sec">
+        <h4>繁殖与目标</h4>
+        <div class="home-actions">
+          <div class="home-card">
+            <h3><span class="ico-slot" data-ico="heart"></span>繁殖模式</h3>
+            <div class="home-seg" id="homeBreedSeg">
+              <button data-k="natural" class="active">自然</button>
+              <button data-k="free">自由</button>
+              <button data-k="off">锁定</button>
+              <button data-k="select">选育</button>
+            </div>
+            <p class="home-note" id="homeBreedNote">—</p>
+            <p class="home-note" id="homeBreedWhy">—</p>
+          </div>
+          <div class="home-card">
+            <h3><span class="ico-slot" data-ico="book"></span>本周</h3>
+            <p class="home-note" id="homeWeekText">—</p>
+            <p class="home-note" id="homeWeekLast">—</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="home-sec">
+        <h4>缸体与时间</h4>
+        <div class="home-actions">
+          <div class="home-card">
+            <h3><span class="ico-slot" data-ico="ruler"></span>自定义缸体</h3>
+            <div class="home-dim"><span>长</span><input type="range" id="homeDimL" min="30" max="200" step="1"><output id="homeDimLv">90</output><small>cm</small></div>
+            <div class="home-dim"><span>宽</span><input type="range" id="homeDimW" min="20" max="80" step="1"><output id="homeDimWv">30</output><small>cm</small></div>
+            <div class="home-dim"><span>高</span><input type="range" id="homeDimH" min="20" max="80" step="1"><output id="homeDimHv">37</output><small>cm</small></div>
+            <p class="home-note">换缸会改变水体容量与画面比例；负载不够时买鱼会被拦。</p>
+          </div>
+          <div class="home-card home-card-speed">
+            <h3><span class="ico-slot" data-ico="clock"></span>时间流速</h3>
+            <div class="speed-top">
+              <div class="speed-read"><b id="homeSpeedVal">100</b><i>×</i></div>
+              <button class="hc-btn" id="homePauseBtn">暂停</button>
+            </div>
+            <input type="range" id="homeSpeedSlider" min="1" max="6000" step="1" value="100">
+            <div class="speed-scale"><span>1×</span><span>100×</span><span>6000×</span></div>
+            <div class="speed-chips" id="homeSpeedChips">
+              <button class="hc-chip" data-v="1">1×</button>
+              <button class="hc-chip" data-v="2">2×</button>
+              <button class="hc-chip" data-v="5">5×</button>
+              <button class="hc-chip" data-v="10">10×</button>
+              <button class="hc-chip" data-v="100">100×</button>
+              <button class="hc-chip" data-v="500">500×</button>
+              <button class="hc-chip" data-v="1000">1000×</button>
+              <button class="hc-chip" data-v="2000">2000×</button>
+              <button class="hc-chip" data-v="6000">6000×</button>
+            </div>
+            <p class="home-note speed-note" id="homeSpeedNote">—</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="home-tab" id="ht-shop">
+      <div class="home-toolbar"><span class="home-note" id="homeShopCount">—</span><div class="home-seg" id="shopSeg"><button data-k="fish" class="active">观赏鱼</button><button data-k="plant">水草</button><button data-k="invert">螺虾</button></div><input type="search" id="homeShopSearch" class="home-search" placeholder="搜索名称 / 拼音" autocomplete="off"></div>
+      <div class="home-shop-grid" id="homeShopList"></div>
+      <div class="home-float dex-float" id="shopDetail" hidden>
+        <button class="hf-close" id="shopDetailClose">✕</button>
+        <div class="dex-stage" id="sfStage">
+          <div class="dex-stage-thumb" id="sfThumb"></div>
+          <span class="dex-stage-hint">实时 3D · 拖动旋转 · 滚轮缩放</span>
+        </div>
+        <div class="hf-body" id="sfBody"></div>
+      </div>
+    </section>
+
+    <section class="home-tab" id="ht-residents">
+      <div class="home-toolbar">
+        <div class="home-seg" id="resSeg"><button data-k="fish" class="active">鱼</button><button data-k="plant">水草</button><button data-k="invert">螺虾</button></div>
+        <span id="homeResCount" class="home-note">—</span>
+      </div>
+      <div class="home-res-grid" id="homeResList"></div>
+      <div class="home-float" id="homeFloat" hidden>
+        <button class="hf-close" id="homeFloatClose">✕</button>
+        <div class="hf-thumb hf-stage" id="hfStage">
+          <div class="dex-stage-thumb" id="hfThumb"></div>
+          <span class="dex-stage-hint">拖动旋转 · 滚轮缩放</span>
+        </div>
+        <div class="hf-body" id="hfBody"></div>
+      </div>
+    </section>
+
+    
+    <section class="home-tab" id="ht-log">
+      <div class="home-toolbar">
+        <div class="home-seg" id="logSeg">
+          <button data-k="all" class="active">全部</button>
+          <button data-k="auto">管家</button>
+          <button data-k="good">好消息</button>
+          <button data-k="warn">警告</button>
+          <button data-k="bad">坏消息</button>
+          <button data-k="info">信息</button>
+        </div>
+        <select id="homeLogLimit" class="shop-var">
+          <option value="15">最近 15 条</option>
+          <option value="30" selected>最近 30 条</option>
+          <option value="100">最近 100 条</option>
+          <option value="0">全部</option>
+        </select>
+        <span class="home-note" id="homeLogCount">—</span><button class="hc-btn" id="homeLogClear" title="删除安装目录 logs/ 下的全部日志文件">🧹 清空</button>
+      </div>
+      <div class="home-note home-log-path" id="homeLogPath"></div>
+      <div class="home-log-list" id="homeLogList"></div>
+    </section>
+
+    
+    <section class="home-tab" id="ht-ach">
+      <div class="home-toolbar"><span class="home-note" id="homeAchCount">—</span></div>
+      <div class="home-ach-grid" id="homeAchList"></div>
+    </section>
+
+    <section class="home-tab" id="ht-setup">
+      <div class="home-sec">
+        <h4>手动操作</h4>
+        <div class="home-actions">
+          <div class="home-card">
+            <h3><span class="ico-slot" data-ico="food"></span>投喂</h3>
+            <div class="home-row"><select id="homeFood"></select><button class="hc-btn" id="homeFeedBtn">撒一把</button></div>
+            <p class="home-note">饲料落在桌面光标处，鱼群会游过去抢食。</p>
+          </div>
+          <div class="home-card">
+            <h3><span class="ico-slot" data-ico="toolbox"></span>维护</h3>
+            <div class="home-row">
+              <button class="hc-btn" data-cmd="water">换水 ⅓</button>
+              <button class="hc-btn" data-cmd="treat">下药</button>
+            </div>
+            <p class="home-note">日常维护；管家开着时会自动做。</p>
+          </div>
+        </div>
+      </div>
+      <div class="home-cols">
+        <div class="home-card"><h3>设备开关</h3><div id="homeEquip"></div></div>
+        <div class="home-card"><h3>自动化管家</h3><div id="homeAuto"></div></div>
+      </div>
+    </section>
+
+    
+
+    <section class="home-tab" id="ht-display">
+      <div class="home-cols">
+        <div class="home-card">
+          <h3>屏幕</h3>
+          <div class="home-seg" id="homeDisplaySeg"><span class="home-note">识别中…</span></div>
+          <h3>亮度</h3>
+          <div class="home-row"><input type="range" id="homeBright" min="10" max="32" step="1" value="15"><span id="homeBrightVal">1.5×</span></div>
+          <p class="home-note">夜间灯光弱时桌面会变暗，调高亮度可压制夜幕遮罩（网页版默认 1.0×）。</p>
+          <h3>夜间显示</h3>
+          <div class="home-toggle-row"><label><input type="checkbox" id="homeNoDim"> 夜间不变暗（不随熄灯变暗，整晚保持明亮）</label></div>
+          <h3>展示方案</h3>
+          <div class="home-seg" id="homeSchemeSeg">
+            <button data-k="fancy">高清</button>
+            <button data-k="standard" class="active">均衡</button>
+            <button data-k="eco">省电</button>
+            <button data-k="still">静帧</button>
+          </div>
+          <p class="home-note">决定内部分辨率与特效：高清 1.25×、均衡 1.0×、省电 0.75× 并关掉光柱；静帧 = 壁纸完全静止（零 GPU 占用），概览数据照常更新。</p>
+          <h3>性能（帧率）</h3>
+          <div class="home-seg" id="homePerfSeg"><button data-k="60">高清 60fps</button><button data-k="30" class="active">均衡 30fps</button><button data-k="15">省电 15fps</button></div>
+          <p class="home-note">壁纸每秒画多少帧，默认 30fps；15fps 更省 GPU，60fps 最顺滑但 GPU 占用约翻倍。电池供电时最高 30fps。</p>
+          <h3>自动静帧</h3>
+          <div class="home-toggle-row"><label><input type="checkbox" id="homeCoverFreeze" checked> 被其他窗口盖住时自动静帧（看不见鱼缸时停止渲染，GPU 占用归零；回到桌面立即恢复）</label></div>
+          <h3>弹层里看鱼</h3>
+          <div class="home-toggle-row"><label><span id="homeDexGlState">检测中…</span>
+            <button class="home-mini-btn" id="homeDexGlReset">重新尝试 3D</button></label></div>
+          <p class="home-note">商店 / 居民的详情默认在「独立小窗」里显示，小窗自己渲染 3D，拖动和网页端图鉴一样跟手；<br>
+            主页窗最大化或屏幕右侧放不下时会退回窗内浮层。万一某个环境建不起 WebGL，会自动降级成主窗推流（画质照旧、手感略钝），点右边按钮可重新检测。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="home-toast" id="homeToast"></div>
+
+  
+</div>
+
+<script src="vendor/three.min.js?v=20261127b"></script>
+<script src="vendor/GLTFLoader.js?v=20261127b"></script>
+<script src="vendor/SkeletonUtils.js?v=20261127b"></script>
+<script src="js/models.js?v=20261127b"></script>
+<script src="js/species.js?v=20261127b"></script>
+<script src="js/pinyin.js?v=20261127b"></script>
+<script src="js/sim.js?v=20261127b"></script>
+<script src="js/render.js?v=20261127b"></script>
+<script src="js/desktop.js?v=20261127b"></script>
+<script src="js/home.js?v=20261127b"></script>
+<script src="js/app.js?v=20261127b"></script>
 </body>
 </html>

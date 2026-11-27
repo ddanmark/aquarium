@@ -6,7 +6,15 @@
   "scripts": {
     "serve": "node tools/serve.js",
     "build:models": "node tools/build-models.js",
-    "verify": "node tools/verify_assets.js"
+    "verify": "node tools/verify_assets.js",
+    "build:desktop-dist": "node tools/build-desktop-dist.js",
+    "predesktop": "node tools/build-desktop-dist.js",
+    "desktop": "tauri dev",
+    "predesktop:build": "node tools/build-desktop-dist.js",
+    "desktop:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
   },
   "keywords": [
     "three.js",
