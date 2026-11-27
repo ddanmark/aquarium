@@ -86,8 +86,7 @@ npm run desktop -- --console   # 启动即打开管理面板
 **热键** Ctrl+Alt+F 投喂 / Ctrl+Alt+P 暂停 / Ctrl+Alt+H 主页；光标晃动鱼会跟；
 繁殖 / 死亡 / 生病推 Windows 通知；全屏应用与锁屏停渲染留模拟；壁纸默认 30fps + 1.0× 内部分辨率
 （明显降低 GPU 占用），电池下限 30fps，帧率不足三级降特效（只关光柱/气泡/焦散，不动分辨率）。存档镜像到
-`%APPDATA%/com.nasblance.chengyu/save.json`。设计与细节见
-[桌面化方案-Windows11](docs/桌面化方案-Windows11.md)。需要 Rust 工具链（首次编译约 5–15 分钟）。
+`%APPDATA%/com.nasblance.chengyu/save.json`。需要 Rust 工具链（首次编译约 5–15 分钟）。
 
 ```bash
 npm run desktop:build    # 打 NSIS 安装包
@@ -144,7 +143,6 @@ aquarium/
 │   ├── build-desktop-dist.js  桌面壳 frontendDist 增量暂存（js + glb + vendor）
 │   ├── verify_assets.js    资源一致性门禁
 │   └── blender/            Blender 脚本（程序化建模、模型减面）
-└── docs/                   设计与迭代文档
 ```
 
 ---
@@ -226,15 +224,8 @@ python tools/ingest.py <模型.glb> <品种id> --name 显示名
 
 ## 文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [工作手册-3D模型与造景](docs/工作手册-3D模型与造景.md) | 迭代记录、踩坑清单、工具链速查（最全，先看这份） |
-| [资产盘点-3D模型来源](docs/资产盘点-3D模型来源.md) | 哪些品种已是写实模型、哪些是程序化低模、孤儿件清理记录 |
-| [写实模型替换计划](docs/写实模型替换计划.md) | 低模 → AI 写实 GLB 的批量替换排期与验收门禁 |
-| [Blender程序化模型](docs/Blender程序化模型.md) | Blender 脚本建模的环境、硬约束、能力边界 |
-| [商店造景与搜索功能](docs/商店造景与搜索功能.md) | 造景 tab、拼音检索、随机造景件的实现说明 |
-| [桌面化方案-Windows11](docs/桌面化方案-Windows11.md) | 参照 deskworlds / Lively 的 Win11 桌面动态壁纸设计：路线选型、WorkerW 架构、分阶段计划 |
-| [仓库与发布](docs/仓库与发布.md) | 什么进版本库、怎么再生成、GitHub Pages 发布与本地网络绕行 |
+详细的设计与迭代文档（模型流水线踩坑清单、桌面化方案、玩法设计、资产盘点等）随源码本地维护，
+不随仓库发布。
 
 ---
 
